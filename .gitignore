@@ -1,0 +1,38 @@
+# Local Apple builds, signing and IDE state
+/build/
+/.build/
+DerivedData/
+*.app/
+*.dSYM/
+*.dmg
+*.xcuserstate
+xcuserdata/
+.DS_Store
+
+# Local Python runtime and test state
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Machine-specific data, credentials and test output
+.workbuddy/
+.env
+.env.*
+*.local
+*.key
+*.pem
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.keychain*
+*.log
+*.jsonl
+*.zip
+*.wav
+*.pcm
+/screenshots/
+/recordings/
