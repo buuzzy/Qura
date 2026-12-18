@@ -149,7 +149,7 @@ struct PageRun {
             || (observation == "entered" && spots.count == 1))
         let changed = observation == "changed" || (observation == "window_changed" && frame.viewport == frame.display.quartz)
         guard expected == nil, verified || (changed && (1...2).contains(spots.count)),
-              time < deadline, index < Self.limit, frame.taken > (previous?.taken ?? -.infinity),
+              time < deadline, (index < Self.limit), frame.taken > (previous?.taken ?? -.infinity),
               frame.taken <= time, time - frame.taken < 2 else { return nil }
         let key = String(UUID().uuidString.prefix(8)).lowercased()
         guard issued.insert(key).inserted else { return nil }

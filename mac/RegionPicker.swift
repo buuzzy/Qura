@@ -63,7 +63,7 @@ import AppKit
         NSColor.black.withAlphaComponent(0.36).setFill(); bounds.fill()
         if let selection, !selection.isEmpty {
             NSColor.black.withAlphaComponent(0.04).setFill()
-            NSRectFillUsingOperation(selection, .copy)
+            selection.fill(using: .copy)
             let stroke = NSBezierPath(rect: selection); stroke.lineWidth = 2
             NSColor.systemMint.setStroke(); stroke.stroke()
         }
