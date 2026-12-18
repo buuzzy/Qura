@@ -25,6 +25,10 @@ struct Desktop {
         else { front = nil }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                               kCGNullWindowID) as? [Packet] ?? []
+        // Newer macOS keeps a full-screen Dock-owned backdrop at layer 20 above
+        // ordinary windows. Only that backdrop is ignored; Dock menus and panels
+        // keep blocking like any other non-target window.
+        let main = NSScreen.main?.frame ?? .zero
         stack = list.compactMap { info -> Surface? in
             guard let pid = info[kCGWindowOwnerPID as String] as? NSNumber, pid.int32Value != me,
                   let number = info[kCGWindowNumber as String] as? NSNumber,
@@ -33,9 +37,14 @@ struct Desktop {
                   let x = box["X"] as? NSNumber, let y = box["Y"] as? NSNumber,
                   let w = box["Width"] as? NSNumber, let h = box["Height"] as? NSNumber else { return nil }
             if let alpha = info[kCGWindowAlpha as String] as? NSNumber, alpha.doubleValue <= 0 { return nil }
-            return Surface(pid: pid.int32Value, number: number.uint32Value,
+            let surface = Surface(pid: pid.int32Value, number: number.uint32Value,
                 frame: CGRect(x: x.doubleValue, y: y.doubleValue, width: w.doubleValue, height: h.doubleValue),
                 layer: layer.intValue)
+            if surface.layer == 20, !main.isEmpty, surface.frame.contains(main),
+               NSRunningApplication(processIdentifier: surface.pid)?.bundleIdentifier == "com.apple.dock" {
+                return nil
+            }
+            return surface
         }
     }
     func covering(_ point: CGPoint) throws -> Surface {
