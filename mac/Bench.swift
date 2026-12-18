@@ -91,7 +91,7 @@ struct LabPlan {
             if plan.simulated { log("离线演练 · 合成界面和模拟坐标，不表示模型能力。") }
             else {
                 log("合成图 · \(models.joined(separator: " / ")) · 最多 \(cases.count * models.count) 次推理，可能计费。")
-                if models.contains(prefs.qwen) { log("Qwen VL 已启用高清输入，可能增加图片用量。") }
+                if models.contains(prefs.qwen) { log("Qwen VL 使用标准请求参数，可能产生图片用量。") }
             }
             let pipe = LabBridge()
             defer { pipe.stop() }

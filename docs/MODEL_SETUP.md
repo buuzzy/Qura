@@ -82,7 +82,7 @@ Qura 按[官方元素定位示例](https://hub.hcompany.ai/models-api/element-lo
 2. 取业务空间详情或推理 API Host 中的 **Workspace ID**。例如示意域名 `example-123.cn-beijing.maas.aliyuncs.com` 在 Qura 只填 `example-123`，不是完整 URL、显示名称、账号 ID、项目 ID 或 Key。请勿照填示例值。
 3. 在设置选「百炼地域」：北京 `cn-beijing` 或新加坡 `ap-southeast-1`。填「业务空间」和 **百炼 Key**。程序不自动跨地域重试；端点可构造不表示该地域一定提供某个模型。
 4. 实时选 `qwen3.8-omni-flash-realtime` 时必须填写空间 ID。也可选择 `qwen3.5-omni-plus-realtime` 或 `qwen3.5-omni-flash-realtime`。对于 3.5 或独立 VL，留空时程序尝试所选地域的兼容共享端点；新账户优先用控制台提供的专属空间。参考 [Omni WebSocket](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) 和 [实时多模态](https://help.aliyun.com/zh/model-studio/realtime)。
-5. 只测定位可将「默认定位」选为 **Qwen VL**，在「Qwen 视觉」选 `qwen3-vl-plus` 或 `qwen3-vl-flash`，保存后用 `bash dev.sh lab qwen --online` 单测。代码显式开启 `vl_high_resolution_images`，用于固定实验条件，可能增加图片 Token 和延迟。参见[视觉理解](https://help.aliyun.com/zh/model-studio/qwen-vl-compatible-with-openai)与[请求参数](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)。
+5. 只测定位可将「默认定位」选为 **Qwen VL**，在「Qwen 视觉」选 `qwen3-vl-plus` 或 `qwen3-vl-flash`，保存后用 `bash dev.sh lab qwen --online` 单测。请求只使用标准接口字段，不附加 `response_format`、`enable_thinking` 或 `vl_high_resolution_images` 等选项；模型返回固定的 `[x, y]` 两个整数，仍按严格规则校验。参见[视觉理解](https://help.aliyun.com/zh/model-studio/qwen-vl-compatible-with-openai)与[请求参数](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)。
 
 ## 三、哪些信息会离开 Mac
 

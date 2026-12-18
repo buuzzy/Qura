@@ -73,19 +73,34 @@ class Points(unittest.TestCase):
     def test_qwen_fields(self):
         for model in QWEN:
             body = request(model, '工具栏搜索')
-            self.assertEqual(body['response_format']['type'], 'json_object')
+            self.assertEqual(body['temperature'], 0.1)
+            self.assertEqual(set(body), {'model', 'temperature', 'max_tokens', 'messages'})
+            self.assertNotIn('response_format', body)
+            self.assertNotIn('enable_thinking', body)
             self.assertNotIn('chat_template_kwargs', body)
             self.assertNotIn('structured_outputs', body)
-            self.assertFalse(body['enable_thinking'])
+            self.assertIn('JSON 数组', body['messages'][0]['content'][-1]['text'])
 
-    def test_qwen_retina_input_is_explicit_and_local_to_vl(self):
+    def test_qwen_array_output_is_strict(self):
+        self.assertEqual(parse(reply('[878, 145]'), arrays=True), (878, 145))
+        self.assertEqual(parse(reply('{"x": 878, "y": 145}'), arrays=True), (878, 145))
+        self.assertEqual(parse(reply('```json\n[1, 1000]\n```'), arrays=True), (1, 1000))
+        for s in ('[]', '[1]', '[1,2,3]', '[1.5, 2]', '[true, 2]', '[-1, 2]',
+                  '[1001, 2]', '["1", 2]', '[0, 0]', '[NaN, 2]', 'note [1, 2]'):
+            with self.subTest(s=s), self.assertRaises(InvalidPoint):
+                parse(reply(s), arrays=True)
+        with self.assertRaises(InvalidPoint):
+            parse(reply('[878, 145]'))
+
+    def test_qwen_standard_openai_payload_and_local_image(self):
         uri = 'data:image/jpeg;base64,AA=='
         for model in QWEN:
             before = request(model, '三个点')
             after = request(model, '三个点', uri)
             for body in (before, after):
-                self.assertIs(body['vl_high_resolution_images'], True)
+                self.assertNotIn('vl_high_resolution_images', body)
                 self.assertNotIn('extra_body', body)
+                self.assertNotIn('response_format', body)
             self.assertEqual(after['messages'][0]['content'][0]['image_url']['url'], uri)
         for model in GEMINI + OMNI:
             self.assertNotIn('vl_high_resolution_images', json.dumps(Codec(model).setup()))

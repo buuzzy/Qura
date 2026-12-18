@@ -106,7 +106,9 @@ struct Query: Sendable {
         let start = now()
         do {
             try Task.checkCancellation()
-            var r = URLRequest(url: endpoint, timeoutInterval: 10)
+            // Qwen VL routinely answers in 6-13 s on a full-size screenshot;
+            // keep this under the locator's 16 s job budget but above 10 s.
+            var r = URLRequest(url: endpoint, timeoutInterval: 15)
             r.httpMethod = "POST"
             r.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")

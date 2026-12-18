@@ -171,7 +171,7 @@ class Engine:
                 row['code'] = item.get('code', 'unavailable')
             else:
                 try:
-                    row['x'], row['y'] = parse(item['body'])
+                    row['x'], row['y'] = parse(item['body'], arrays=name in QWEN)
                 except InvalidPoint as err:
                     row['code'] = str(err)
             rows.append(row)
