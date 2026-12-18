@@ -39,6 +39,11 @@ private extension NSColor {
         var marks: [Mark] = []
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
+            if marks.count == 2, marks[0].label.hasPrefix("起点") {
+                let path = NSBezierPath()
+                path.move(to: marks[0].spot.cocoa(bounds)); path.line(to: marks[1].spot.cocoa(bounds))
+                path.lineWidth = 2; NSColor.foam.withAlphaComponent(0.8).setStroke(); path.stroke()
+            }
             for mark in marks {
                 let p = mark.spot.cocoa(bounds)
                 let r: CGFloat = mark.secondary ? 16 : 11
@@ -65,14 +70,15 @@ private extension NSColor {
         }
     }
     private var window: FloatingPanel?
-    func show(_ marks: [Mark], on map: DisplayMap) {
+    func show(_ marks: [Mark], on map: DisplayMap, viewport: CGRect? = nil) {
         clear()
-        let layer = FloatingPanel(size: map.cocoa.size, interactive: false)
-        let canvas = Canvas(frame: CGRect(origin: .zero, size: map.cocoa.size))
+        let rect = map.cocoaRect(viewport ?? map.quartz)
+        let layer = FloatingPanel(size: rect.size, interactive: false)
+        let canvas = Canvas(frame: CGRect(origin: .zero, size: rect.size))
         canvas.marks = marks
         layer.contentView = canvas
         layer.level = .floating
-        layer.setFrame(map.cocoa, display: true)
+        layer.setFrame(rect, display: true)
         layer.orderFrontRegardless()
         window = layer
     }
@@ -133,10 +139,18 @@ private extension NSColor {
     }
 }
 
+struct Approval {
+    let title: String
+    let perform: () -> Void
+}
+
 @MainActor final class Bar: NSObject {
     enum Phase { case idle, connecting, live }
-    private let panel = FloatingPanel(size: CGSize(width: 320, height: 56), interactive: true)
-    private let glass = Glass(frame: NSRect(x: 0, y: 0, width: 320, height: 56))
+    private let panel = FloatingPanel(size: CGSize(width: 356, height: 56), interactive: true)
+    lazy var answers = Answers(anchor: panel)
+    lazy var activity = ActivityPanel(anchor: panel)
+    private let timeline = PanelButton(frame: .zero)
+    private let glass = Glass(frame: NSRect(x: 0, y: 0, width: 356, height: 56))
     private let name = DragLabel(labelWithString: "Qura")
     private let sub = DragLabel(labelWithString: "")
     private let extra = DragLabel(wrappingLabelWithString: "")
@@ -164,7 +178,7 @@ private extension NSColor {
         extra.maximumNumberOfLines = 2; extra.lineBreakMode = .byTruncatingTail
         for label in [name, sub, extra] { glass.addSubview(label) }
         for (button, x, action) in [(mic, 201, #selector(toggle)), (focus, 242, #selector(aim)),
-                                    (more, 277, #selector(menu))] {
+                                    (timeline, 278, #selector(showTimeline)), (more, 314, #selector(menu))] {
             button.frame = NSRect(x: CGFloat(x), y: 10, width: 36, height: 36)
             button.isBordered = false; button.imagePosition = .imageOnly
             button.refusesFirstResponder = true
@@ -173,9 +187,12 @@ private extension NSColor {
             glass.addSubview(button)
         }
         mic.contentTintColor = .ink
+        icon(timeline, "list.bullet.rectangle", "展开或收起操作记录")
         icon(more, "ellipsis", "更多选项")
+        activity.answerFrame = { [weak self] in self?.answers.visibleFrame }
+        answers.onLayout = { [weak self] in self?.activity.position() }
         review.frame = NSRect(x: 202, y: 67, width: 105, height: 30)
-        review.title = "确认单击"; review.bezelStyle = .rounded
+        review.title = "确认操作"; review.bezelStyle = .rounded
         review.target = review; review.action = #selector(ReviewButton.releaseConsent)
         review.refusesFirstResponder = true; review.isHidden = true
         glass.addSubview(review)
@@ -187,7 +204,12 @@ private extension NSColor {
         button.toolTip = hint
     }
     @objc private func toggle() { onLive() }
-    @objc private func aim() { pending ? onCancel() : onProbe() }
+    @objc private func aim() {
+        if pending { onCancel() }
+        else if glass.hot { answers.toggle() }
+        else { onProbe() }
+    }
+    @objc private func showTimeline() { activity.toggle() }
     @objc private func menu() { onMenu(more) }
 
     func home() {
@@ -198,27 +220,40 @@ private extension NSColor {
     static func canShowControl(_ label: String) -> Bool {
         // The first line of a review must show the entire actual AX label.
         let text = "控件：" + label
-        return (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5)]).width <= 171
+        return (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5)]).width <= 278
+    }
+    static func reviewTextHeight(_ detail: String) -> CGFloat {
+        let measured = (detail as NSString).boundingRect(with: NSSize(width: 278, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: NSFont.systemFont(ofSize: 12.5)]).height
+        return max(37, ceil(measured) + 8)
     }
     func setMeter(_ peak: CGFloat) {
         glass.peak = peak; glass.needsDisplay = true
     }
     func render(_ phase: Phase, _ subtitle: String, detail: String = "", busy: Bool = false,
-                consent: (() -> Void)? = nil) {
+                consent: Approval? = nil) {
         pending = busy
+        if busy { answers.hide() }
+        mic.contentTintColor = phase == .idle ? .ink : .systemRed
         let active = phase != .idle
         glass.hot = active
         name.stringValue = phase == .live ? "Qura  ·  共享中" : (active ? "Qura  ·  连接中" : "Qura")
         sub.stringValue = subtitle
         extra.stringValue = detail
         glass.toolTip = subtitle + (detail.isEmpty ? "" : "\n" + detail)
-        review.consent = consent
+        review.consent = consent?.perform
         review.isHidden = consent == nil
-        extra.frame = NSRect(x: 17, y: 65, width: consent == nil ? 286 : 180, height: 37)
+        review.title = consent?.title ?? "确认操作"
+        extra.maximumNumberOfLines = consent == nil ? 2 : 0
+        extra.lineBreakMode = consent == nil ? .byTruncatingTail : .byCharWrapping
+        let textHeight: CGFloat = consent == nil ? 37 : Self.reviewTextHeight(detail)
+        extra.frame = NSRect(x: 17, y: 65, width: 286, height: textHeight)
         extra.isHidden = detail.isEmpty
+        review.frame = NSRect(x: 145, y: extra.frame.maxY + 3, width: 162, height: 30)
         icon(mic, active ? "stop.fill" : "mic.fill", active ? "停止共享" : "开始实时共享…")
-        icon(focus, busy ? "xmark" : "scope", busy ? "取消当前定位" : (active ? "停止共享并打开定位测试" : "定位测试"))
-        let h: CGFloat = detail.isEmpty && consent == nil ? 56 : 110
+        icon(focus, busy ? "xmark" : (active ? "text.bubble" : "scope"),
+             busy ? "取消当前操作" : (active ? "显示或隐藏本次回答" : "定位测试"))
+        let h: CGFloat = consent != nil ? review.frame.maxY + 10 : (detail.isEmpty ? 56 : 110)
         if panel.frame.height != h {
             var rect = panel.frame
             rect.origin.y = rect.maxY - h

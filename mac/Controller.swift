@@ -7,6 +7,8 @@ import AppKit
     private let link = LiveLink()
     private let audio = VoiceIO()
     private let locator = Locator()
+    private let shortcut = StopShortcut()
+    private var picker: RegionPicker?
     private lazy var bar = Bar()
     private var status: NSStatusItem?
     private var prefs = Preferences.load()
@@ -24,11 +26,18 @@ import AppKit
     private var lastInput: TimeInterval = 0
     private var lastFrame: TimeInterval = 0
     private var lastMeter: TimeInterval = 0
-    private var lastCaption = ""
-    private var captionAt: TimeInterval = 0
+    @objc private func history() { if !locator.busy { bar.answers.open() } }
     private var defaultLine: String {
         let mode = prefs.allowClick ? "需确认" : "预览"
-        return ready ? "\(prefs.liveTitle) · \(prefs.primaryTitle) · \(mode)" : "核心未就绪"
+        guard ready else { return "核心未就绪" }
+        if phase == .idle { return UserDefaults.standard.data(forKey: "models.v1") == nil ? "点麦克风开始设置" : "随时开始 · \(mode)" }
+        if source == nil { return "正在连接…" }
+        if source?.page != nil { return "框选网页 · 任务确认" }
+        if !locator.scope.entries.isEmpty {
+            if locator.scope.closeTabs { return "共享中 · 关标签免确认" }
+            return locator.scope.quick ? "共享中 · 导航免确认" : "共享中 · 应用已授权"
+        }
+        return "主屏和麦克风 · \(mode)"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -36,9 +45,24 @@ import AppKit
         bar.onMenu = { [weak self] button in self?.openMenu(button) }
         bar.onProbe = { [weak self] in self?.probe() }
         bar.onCancel = { [weak self] in self?.cancel() }
-        locator.send = { [weak self] in self?.send($0) }
+        locator.send = { [weak self] packet in
+            guard let self else { return }
+            if packet["frame"] != nil {
+                guard self.phase == .live, self.source != nil else { return }
+                self.lastFrame = now()
+            }
+            self.send(packet)
+        }
+        locator.activity = { [weak self] event in self?.bar.activity.append(event) }
+        locator.avoid = { [weak self] area in self?.bar.activity.avoid(area) }
+        locator.stopSharing = { [weak self] in self?.halt($0) }
+        locator.cancelTask = { [weak self] reason, stage in self?.cancelOperation(reason, stage: stage) }
         locator.notice = { [weak self] in self?.message($0) }
-        locator.dismiss = { [weak self] in self?.restore() }
+        locator.dismiss = { [weak self] in
+            guard let self else { return }
+            if self.phase == .idle { self.shortcut.remove() }
+            self.restore()
+        }
         locator.show = { [weak self] title, text, consent in
             guard let self else { return }
             self.hideText?.cancel()
@@ -72,7 +96,8 @@ import AppKit
                 self.epoch &+= 1
                 self.link.discardBufferedNonAudio()
                 self.audio.interrupt()
-                self.lastCaption = ""
+                self.bar.answers.hide()
+                self.locator.recordStop(.interrupted)
                 self.locator.reset()
                 self.restore()
             }
@@ -117,10 +142,16 @@ import AppKit
         halt("已停止共享")
     }
     @objc private func spaceChanged(_ notification: Notification) {
-        if locator.busy { cancel() }
+        if picker != nil || source?.page != nil { halt(Problem("pageChanged").label) }
+        else if locator.busy && !locator.switchingSpace { cancel() }
     }
     @objc private func displayChanged(_ notification: Notification) {
-        if phase != .idle || locator.busy { halt(Problem("display").label) }
+        if phase == .live, let source, source.page == nil,
+           let current = try? DisplayMap.primary(), source.map.sameGeometry(as: current) {
+            if locator.busy && !locator.switchingSpace { cancel() }
+            return
+        }
+        if phase != .idle || locator.busy || picker != nil { halt(Problem("display").label) }
         bar.home()
     }
     private func send(_ packet: Packet) {
@@ -144,12 +175,11 @@ import AppKit
     private func restore() {
         hideText?.cancel(); hideText = nil
         if locator.busy { return }
-        if phase == .live && now() - captionAt < 4 && !lastCaption.isEmpty {
-            message(lastCaption, duration: 4 - (now() - captionAt))
-        } else { bar.render(phase, defaultLine) }
+        bar.render(phase, defaultLine)
     }
     private func message(_ text: String, duration: TimeInterval = 5) {
         guard !locator.busy else { return }
+        if phase == .idle { shortcut.remove() }
         hideText?.cancel()
         bar.render(phase, defaultLine, detail: text)
         hideText = Task { [weak self] in
@@ -161,12 +191,13 @@ import AppKit
     }
     private func halt(_ label: String? = nil) {
         epoch &+= 1
+        picker?.dismiss(); picker = nil; shortcut.remove()
         phase = .idle; liveSince = nil
         handshake?.cancel(); handshake = nil
         frames?.cancel(); frames = nil
         watchdog?.cancel(); watchdog = nil
         hideText?.cancel(); hideText = nil
-        source = nil; lastCaption = ""; lastInput = 0; lastFrame = 0
+        source = nil; bar.activity.clear(); bar.answers.clear(); lastInput = 0; lastFrame = 0
         locator.resetSession(); link.close(); audio.stop()
         send(["type": "close"])
         bar.setMeter(0); bar.render(.idle, defaultLine)
@@ -175,20 +206,67 @@ import AppKit
         if let label { message(label) }
     }
     @objc private func cancel() {
+        cancelOperation(locator.alreadyPosted ? "已停止后续操作，已发出的操作无法撤回" : "已取消当前操作")
+    }
+    private func cancelOperation(_ reason: String, stage: ActivityEvent.Stage = .cancelled) {
         guard locator.busy else { return }
+        locator.recordStop(stage)
         epoch &+= 1
         link.discardBufferedNonAudio()
         locator.reset(); send(["type": "cancel"])
-        audio.interrupt(); lastCaption = ""
-        message("已取消定位", duration: 1.4)
+        audio.interrupt(); bar.answers.hide()
+        message(reason, duration: 3)
     }
 
-    @objc private func toggleLive() {
+    @objc private func authorizeApps() {
+        let stamp = epoch
+        guard phase == .idle, !locator.busy, ready else { return }
+        if prefs.allowClick {
+            do { try ClickGuard.checkAccess() }
+            catch { message(Problem(problemCode(error)).label); return }
+        }
+        guard let scope = AppScope.choose(clicks: prefs.allowClick), epoch == stamp else { return }
+        start(scope)
+    }
+    @objc private func selectPage() {
+        guard ready, phase == .idle, picker == nil, !locator.busy else { return }
+        guard prefs.allowClick else { message(Problem("enableActions").label); return }
+        let stamp = epoch
+        do {
+            try ClickGuard.checkAccess()
+            let focus = try FocusedWindow()
+            let display = try DisplayMap.primary()
+            guard FrontAction.browsers.contains(focus.app.bundleIdentifier ?? "") else { throw Problem("scope") }
+            guard Dialogs.pageConsent(prefs), epoch == stamp else { return }
+            let selection = RegionPicker(display: display)
+            picker = selection
+            selection.begin { [weak self, weak selection] area in
+                guard let self, let selection, self.picker === selection, self.epoch == stamp else { return }
+                self.picker = nil
+                guard let area else { self.restore(); return }
+                do {
+                    try focus.validate()
+                    let page = try PageScope(area: area, display: display, pid: focus.pid)
+                    self.start(AppScope(), page: page)
+                } catch { self.message(Problem(problemCode(error)).label) }
+            }
+        } catch { message(Problem(problemCode(error)).label) }
+    }
+    @objc private func toggleLive() { start(AppScope()) }
+    private func start(_ scope: AppScope, page: PageScope? = nil) {
         if phase != .idle { halt("已停止共享"); return }
+        if UserDefaults.standard.data(forKey: "models.v1") == nil {
+            switch Dialogs.welcome() {
+            case .alertFirstButtonReturn: previewAnswers()
+            case .alertSecondButtonReturn: settings()
+            default: break
+            }
+            return
+        }
         halt()
         guard ready else { message(Problem("notReady").label); return }
         do {
-            if consented != prefs {
+            if page == nil && consented != prefs {
                 let prior = epoch
                 let answer = Dialogs.consent(prefs)
                 guard answer.approved, epoch == prior else { return }
@@ -197,6 +275,11 @@ import AppKit
             let beforeKeys = epoch
             let req = try LiveLink.endpoint(prefs)
             guard ready, epoch == beforeKeys else { return }
+            if prefs.allowClick || !scope.entries.isEmpty {
+                guard shortcut.install({ [weak self] in self?.halt("已紧急停止共享，已发出的操作无法撤回") })
+                else { throw Problem("shortcut") }
+            }
+            locator.scope = scope
             phase = .connecting; bar.render(.connecting, prefs.liveTitle + " · 检查权限")
             let stamp = epoch
             handshake = Task { [weak self] in
@@ -206,12 +289,13 @@ import AppKit
                     try Task.checkCancellation()
                     try await VoiceIO.requestPermission()
                     try Task.checkCancellation()
-                    let screen = try await ScreenSource()
+                    let screen = try await ScreenSource(page: page)
                     guard self.epoch == stamp, !Task.isCancelled else { return }
                     self.source = screen
                     self.bar.render(.connecting, self.prefs.liveTitle + " · 等待握手")
                     self.link.open(req)
-                    self.send(["type": "open", "model": self.prefs.live])
+                    self.send(["type": "open", "model": self.prefs.live, "page": page != nil,
+                               "desktop": self.prefs.allowClick && !scope.entries.isEmpty && page == nil])
                     try await Task.sleep(nanoseconds: 18_000_000_000)
                     if self.epoch == stamp, self.phase == .connecting { self.halt(Problem("timeout").label) }
                 } catch {
@@ -226,7 +310,8 @@ import AppKit
         do { try audio.start() } catch { halt(Problem(problemCode(error)).label); return }
         phase = .live; liveSince = epoch; lastInput = 0; lastFrame = 0
         bar.render(.live, defaultLine)
-        status?.button?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "正在共享主屏和麦克风")
+        let shared = screen.page == nil ? "正在共享主屏和麦克风" : "正在共享框选网页和麦克风"
+        status?.button?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: shared)
         status?.button?.toolTip = "Qura · 共享中，点按停止"
         let start = now()
         frames = Task { [weak self] in
@@ -236,12 +321,17 @@ import AppKit
                         try await Task.sleep(nanoseconds: 50_000_000)
                         continue
                     }
+                    guard let ticket = screen.stream.ticket(at: now()) else {
+                        try await Task.sleep(nanoseconds: 80_000_000)
+                        continue
+                    }
                     let frameEpoch = self.epoch
                     let still = try await screen.capture(detail: false)
                     let data = try await still.jpeg(detail: false)
                     guard self.source === screen, self.phase == .live, !Task.isCancelled else { return }
-                    // A capture started before barge-in must not be relabelled as a new frame.
-                    if frameEpoch == self.epoch {
+                    try screen.validate()
+                    // A capture started before an action or interruption cannot overtake its feedback.
+                    if frameEpoch == self.epoch, screen.stream.commit(ticket, at: now()) {
                         self.lastFrame = now()
                         self.send(["type": "frame", "data": data])
                     }
@@ -258,7 +348,9 @@ import AppKit
                 let t = now()
                 if t - start >= 600 { self.halt("已到 10 分钟上限，停止共享"); return }
                 if t - max(start, self.lastInput) > 5 { self.halt(Problem("microphone").label); return }
-                if t - max(start, self.lastFrame) > 8 { self.halt(Problem("capture").label); return }
+                // A reserved feedback frame temporarily replaces the periodic stream.
+                let frameLimit: TimeInterval = screen.stream.isReserved ? 14 : 8
+                if t - max(start, self.lastFrame) > frameLimit { self.halt(Problem("capture").label); return }
             }
         }
     }
@@ -296,13 +388,23 @@ import AppKit
             }
         case "caption":
             if phase == .live, let words = packet["text"] as? String {
-                lastCaption = String(words.replacingOccurrences(of: "\n", with: " ").suffix(40))
-                captionAt = now(); message(lastCaption, duration: 4)
+                if let id = packet["reply"] as? Int, let delta = packet["delta"] as? String {
+                    bar.answers.append(id, delta, show: !locator.busy)
+                } else { message(words) }
             }
         case "interrupt", "dismiss":
-            audio.interrupt(); lastCaption = ""; locator.reset(); restore()
+            locator.recordStop(type == "interrupt" ? .interrupted : .cancelled)
+            audio.interrupt(); bar.answers.hide(); locator.reset(); restore()
         case "clear":
             if let id = packet["id"] as? String { locator.clear(id) }
+        case "native":
+            guard phase == .live, let source else { return }
+            locator.native(packet, prefs: prefs, sharing: source)
+        case "page_ready":
+            guard phase == .live, source != nil, let id = packet["id"] as? String else { return }
+            locator.pageReady(id)
+        case "page_end":
+            if phase == .live { locator.pageEnd(completed: Spot.boolean(packet["completed"]) == true) }
         case "capture": locator.capture(packet, prefs: prefs, sharing: phase == .live ? source : nil)
         case "points": locator.points(packet)
         case "hint": locator.hint(packet["code"] as? String ?? "protocol")
@@ -321,13 +423,28 @@ import AppKit
         req.front = targetApp
         guard !req.target.isEmpty, req.target.unicodeScalars.count <= 240,
               req.target.rangeOfCharacter(from: .newlines) == nil else { message(Problem("bad_target").label); return }
+        if req.click && !shortcut.install({ [weak self] in self?.halt("已紧急停止") }) {
+            message(Problem("shortcut").label); return
+        }
         locator.probe(req)
     }
     @objc private func calibrate() {
         halt(); bar.home()
         do { try locator.calibrate() } catch { message(Problem(problemCode(error)).label) }
     }
+    @objc private func previewAnswers() {
+        guard phase == .idle, !locator.busy else { return }
+        bar.answers.preview()
+    }
     @objc private func settings() {
+        halt(); consented = nil
+        do {
+            if let next = try Dialogs.simple(prefs) {
+                prefs = next; send(prefs.packet); message("偏好已保存", duration: 2)
+            }
+        } catch { message(Problem(problemCode(error)).label) }
+    }
+    @objc private func custom() {
         halt(); consented = nil
         do {
             if let next = try Dialogs.settings(prefs) {
@@ -344,6 +461,10 @@ import AppKit
         halt()
         do { try ClickGuard.checkAccess(); message("辅助功能已授权") }
         catch { message(Problem(problemCode(error)).label) }
+    }
+    @objc private func activityMode(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? String, let mode = ActivityLog.Mode(rawValue: value) else { return }
+        bar.activity.select(mode)
     }
     @objc private func home() { bar.home() }
     @objc private func quit() { NSApp.terminate(nil) }
@@ -375,15 +496,35 @@ import AppKit
         }
         let prefix = phase == .idle ? "" : "停止并"
         add(phase == .idle ? "开始实时共享…" : "停止共享", #selector(toggleLive))
-        if locator.busy { add("取消定位", #selector(cancel)) }
-        add(prefix + "定位测试 / 同图对比…", #selector(probe))
-        add(prefix + "离线坐标自检", #selector(calibrate))
-        menu.addItem(.separator())
-        add(prefix + "打开设置…", #selector(settings))
-        add(prefix + "申请辅助功能…", #selector(requestAX))
-        add(prefix + "移除本机密钥…", #selector(forget))
-        add(prefix + "重载核心", #selector(reloadCore))
-        add("悬浮窗归位", #selector(home))
+        if phase == .idle && !locator.busy && picker == nil {
+            add("整个主屏 · 选择授权应用…", #selector(authorizeApps))
+            add("仅框选本地网页…", #selector(selectPage))
+        }
+        if locator.busy { add("取消操作", #selector(cancel)) }
+        if phase == .live && !locator.busy { add("本次回答", #selector(history)) }
+        let display = NSMenu(title: "操作记录")
+        display.autoenablesItems = false
+        menu.addItem(withTitle: display.title, action: nil, keyEquivalent: "").submenu = display
+        for mode in ActivityLog.Mode.allCases {
+            let item = display.addItem(withTitle: mode.title, action: #selector(activityMode(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = mode.rawValue
+            item.state = bar.activity.mode == mode ? .on : .off
+        }
+        if phase == .idle { add("体验字幕演示", #selector(previewAnswers)) }
+        add(prefix + "偏好设置…", #selector(settings))
+        let tools = NSMenu(title: "高级与诊断")
+        tools.autoenablesItems = false
+        let parent = menu.addItem(withTitle: tools.title, action: nil, keyEquivalent: "")
+        parent.submenu = tools
+        for (title, action) in [(prefix + "模型与密钥…", #selector(custom)),
+                                (prefix + "定位测试 / 同图对比…", #selector(probe)),
+                                (prefix + "离线坐标自检", #selector(calibrate)),
+                                (prefix + "申请辅助功能…", #selector(requestAX)),
+                                (prefix + "移除本机密钥…", #selector(forget)),
+                                (prefix + "重载核心", #selector(reloadCore)),
+                                ("悬浮窗归位", #selector(home))] {
+            tools.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
         menu.addItem(.separator()); add("退出 Qura", #selector(quit))
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 4 : -4), in: button)
     }

@@ -191,12 +191,32 @@ class Sessions(unittest.TestCase):
         self.assertEqual((ff['id'], ff['response']['status']), ('c0', 'preview_only'))
         self.assertEqual(self.e.handle(dict(type='finish', id=job['id'], status='posted')), [])
 
+    def test_caption_history_stream(self):
+        for google in (True, False):
+            online(self.e, google)
+            for number in (1, 2):
+                rid = str(number)
+                if not google:
+                    self.remote({'type': 'response.created', 'response': {'id': rid}})
+                chunks = ['开头', '屏幕内容' * 180, '\n', ' ', '结尾']
+                received = []
+                for text in chunks:
+                    msg = ({'serverContent': {'outputTranscription': {'text': text}}} if google else
+                           dict(type='response.audio_transcript.delta', response_id=rid, delta=text))
+                    row, = self.remote(msg)
+                    self.assertEqual(row['reply'], number)
+                    received.append(row['delta'])
+                self.assertEqual(''.join(received), ''.join(chunks))
+                self.remote({'serverContent': {'turnComplete': True}} if google else
+                            {'type': 'response.done', 'response': {'id': rid, 'status': 'completed'}})
+            self.e.handle({'type': 'close'})
+
     def test_playback_and_transcript(self):
         online(self.e)
         result = self.remote({'serverContent': {'modelTurn': {'parts': [
             {'inlineData': {'mimeType': 'audio/pcm;rate=24000', 'data': 'AA=='}},
             {'text': 'hidden', 'thought': True}]}, 'outputTranscription': {'text': '好'}}})
-        self.assertEqual(result, [{'type': 'audio', 'data': 'AA=='}, {'type': 'caption', 'text': '好'}])
+        self.assertEqual(result, [{'type': 'audio', 'data': 'AA=='}, {'type': 'caption', 'text': '好', 'delta': '好', 'reply': 1}])
         self.assertEqual(self.remote({'goAway': {}})[0]['code'], 'expired')
 
     def test_interrupt_clears_current_and_late_results(self):
@@ -284,7 +304,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.e.codec.response_id, 'new')
         self.assertFalse(self.remote({'type': 'response.audio_transcript.delta', 'delta': 'unscoped'}))
         self.assertEqual(self.remote({'type': 'response.audio_transcript.delta', 'response_id': 'new',
-                                      'delta': 'hi'}), [{'type': 'caption', 'text': 'hi'}])
+                                      'delta': 'hi'}), [{'type': 'caption', 'text': 'hi', 'delta': 'hi', 'reply': 1}])
 
     def test_qwen_only_scoped_audio_and_captions_can_play(self):
         for model in OMNI:
@@ -403,7 +423,7 @@ class Sessions(unittest.TestCase):
         for old in ('one', 'speech_stopped', 'committed'):
             self.assertFalse(self.remote({'type': 'response.created', 'response': {'id': old}}))
         self.assertEqual(self.remote(dict(type='response.text.delta', response_id='next', delta='新')),
-                         [{'type': 'caption', 'text': '新'}])
+                         [{'type': 'caption', 'text': '新', 'delta': '新', 'reply': 2}])
 
     def test_gemini_cancel_keeps_mic_and_reopens_only_at_turn_boundary(self):
         for vad in (False, True):
