@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleDisplayName</key><string>Qura</string>
+    <key>CFBundleName</key><string>Qura</string>
+    <key>CFBundleExecutable</key><string>Qura</string>
+    <key>CFBundleIdentifier</key><string>dev.qura.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>仅在你开始实时共享后将麦克风声音发送给所选的实时模型，停止共享即停止采集。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>将主屏画面用于你发起的实时会话或控件定位，并在确认单击前于本机重新核对。</string>
+</dict>
+</plist>
