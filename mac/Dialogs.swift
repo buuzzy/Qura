@@ -63,6 +63,63 @@ struct Probe {
         return answer
     }
 
+    static func welcome() -> NSApplication.ModalResponse {
+        run(dialog("先试试 Qura", "看看长回答如何展开和回看。演示不用密钥，不读取主屏或麦克风。连接服务后，再由你决定何时共享。", actions: ["看演示", "连接服务", "稍后"]))
+    }
+
+    static func simple(_ current: Preferences) throws -> Preferences? {
+        let fresh = UserDefaults.standard.data(forKey: "models.v1") == nil
+        let box = dialog("偏好设置", "当前：\(current.liveTitle) 对话 · \(current.primaryTitle) 定位。更换服务会进入下一步，不会自动开始共享。", actions: ["继续", "取消"])
+        let fields = Fields(frame: NSRect(x: 0, y: 0, width: 358, height: 172))
+        let defaults = UserDefaults.standard
+        let choices = [fresh ? "暂不连接，只调显示" : "保持当前服务", "通义千问 · 对话和定位", "Gemini · 保留当前定位", "自定义模型与密钥"]
+        let service = fields.choice("服务", choices, choices[fresh ? 1 : 0], y: 0)
+        let sound = fields.check("播放语音回复", on: current.sound, y: 34)
+        let subtitles = fields.check("自动显示字幕", on: !defaults.bool(forKey: "hideCaptions"), y: 63)
+        let size = fields.choice("字幕大小", ["标准", "大字"], defaults.bool(forKey: "largeCaptions") ? "大字" : "标准", y: 93)
+        let action = fields.choice("屏幕操作", ["仅圈出位置", "默认确认后操作"], current.allowClick ? "默认确认后操作" : "仅圈出位置", y: 129)
+        box.accessoryView = fields
+        guard run(box) == .alertFirstButtonReturn else { return nil }
+        var next = current
+        next.sound = sound.state == .on; next.allowClick = action.indexOfSelectedItem == 1
+        switch service.indexOfSelectedItem {
+        case 1, 2:
+            let ali = service.indexOfSelectedItem == 1
+            let key: Secret = ali ? .ali : .google
+            let info = ali ? "使用同一把百炼密钥对话和定位。业务空间 ID 必填，地域须匹配。" : "先连接 Gemini 对话。定位保留 \(next.primaryTitle)，需要对应密钥，可在高级设置配置。"
+            let setup = dialog(ali ? "连接通义千问" : "连接 Gemini", info + "\n密钥仅存本机钥匙串，留空沿用已有值。服务可能计费。", actions: ["保存", "取消"])
+            let form = Fields(frame: NSRect(x: 0, y: 0, width: 358, height: ali ? 112 : 38))
+            let input = NSSecureTextField(frame: .zero)
+            form.put(input, at: 0, heading: key.title + " Key")
+            defer { input.stringValue = "" }
+            let space = NSTextField(string: current.workspace)
+            var region: NSPopUpButton?
+            if ali {
+                region = form.choice("地域", Models.regions, next.region, y: 35)
+                form.put(space, at: 72, heading: "业务空间 ID")
+            }
+            setup.accessoryView = form
+            guard run(setup, first: input) == .alertFirstButtonReturn else { return nil }
+            if ali {
+                next.live = Models.ali[0]; next.primary = "qwen"
+                next.region = region?.titleOfSelectedItem ?? ""
+                next.workspace = space.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = try next.aliyunHost(requireSpace: true)
+            } else { next.live = Models.google[0] }
+            let value = try Secret.checked(input.stringValue)
+            if value.isEmpty { _ = try key.read() } else { try key.save(value) }
+        case 3:
+            guard let custom = try settings(next) else { return nil }
+            next = custom
+        default: break
+        }
+        defaults.set(subtitles.state != .on, forKey: "hideCaptions")
+        defaults.set(size.indexOfSelectedItem == 1, forKey: "largeCaptions")
+        if fresh && service.indexOfSelectedItem == 0 { return nil }
+        next.save()
+        return next
+    }
+
     static func settings(_ current: Preferences) throws -> Preferences? {
         let box = dialog("Qura 设置", "密钥仅存本机钥匙串，留空保留原值。切换模型无需重新编译。",
                          actions: ["保存", "取消"])
@@ -83,8 +140,8 @@ struct Probe {
             secrets.append((key, field))
         }
         let speaker = fields.check("播放语音回复（建议戴耳机）", on: current.sound, y: 303)
-        let clicks = fields.check("允许请求单击，每次都需要我按按钮确认", on: current.allowClick, y: 331)
-        let hint = NSTextField(labelWithString: "单击另需在更多菜单申请辅助功能。关闭时只显示落点。")
+        let clicks = fields.check("开启屏幕操作，默认需要我按按钮确认", on: current.allowClick, y: 331)
+        let hint = NSTextField(labelWithString: "需辅助功能。连续操作请从“更多”选择应用或框选本地网页。")
         hint.font = .systemFont(ofSize: 11.5); hint.textColor = .secondaryLabelColor
         fields.put(hint, at: 361)
         box.accessoryView = fields
@@ -119,9 +176,14 @@ struct Probe {
         return true
     }
 
+    static func pageConsent(_ p: Preferences) -> Bool {
+        let box = dialog("框选本地网页", "请用主屏浏览器直接打开可信的 .html 文件（file://），拖框只选网页内容，不含地址栏。右键取消。\n\n本机按窗口过滤并裁剪，只把框内画面和麦克风发给 \(p.live)。定位用框内清晰截图发给 \(p.primaryModel)，拖动会定位两次，可能计费。\n\n每项任务首次操作由你确认，之后框内最多共 8 步、90 秒。画布控件可能无法识别，勿框入敏感内容。Control + Option + Q 停止共享。", actions: ["开始框选", "取消"])
+        return run(box) == .alertFirstButtonReturn
+    }
+
     static func consent(_ p: Preferences) -> (approved: Bool, remember: Bool) {
         let cost = p.primary == "qwen" ? "Qwen VL 高清输入可能增加用量。" : ""
-        let box = dialog("共享主屏和麦克风？", "声音和主屏画面（约每秒一帧）会发给 \(p.live)。请求定位时，另发一张清晰截图和目标描述给 \(p.primaryModel)。\(cost)\n\n请先关闭敏感内容。模型可能计费；按红色停止键结束，本次最多 10 分钟。",
+        let box = dialog("共享主屏和麦克风？", "声音和主屏画面（约每秒一帧）会发给 \(p.live)。每次定位另发清晰截图和目标描述给 \(p.primaryModel)，拖动会用同图定位两次。\(cost)\n\n请先关闭敏感内容。模型可能计费；按红色停止键结束，本次最多 10 分钟。启用操作时也可按 Control + Option + Q 停止。",
                          actions: ["开始共享", "取消"])
         box.showsSuppressionButton = true
         box.suppressionButton?.title = "本次运行、相同设置下不再提示"

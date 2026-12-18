@@ -96,7 +96,7 @@ for f in "$ROOT"/mac/*.swift; do
   if [ "${f##*/}" != main.swift ]; then SOURCES+=("$f"); fi
 done
 FLAGS=(-parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 -sdk "$SDK" -module-cache-path "$OUT/modules"
-       -framework AppKit -framework AVFoundation -framework ApplicationServices -framework CoreGraphics
+       -framework AppKit -framework AVFoundation -framework ApplicationServices -framework Carbon -framework CoreGraphics
        -framework CoreText -framework CoreVideo -framework ImageIO -framework ScreenCaptureKit -framework Security -framework UniformTypeIdentifiers)
 /usr/bin/plutil -lint "$ROOT/mac/Info.plist"
 if [ "$MODE" = test ]; then

@@ -61,11 +61,15 @@ struct Query: Sendable {
 
     /// One encoded image for all models. An individual error remains a result.
     static func batch(_ queries: [Query], jpegURL: String) async -> [GroundReply] {
-        await withTaskGroup(of: GroundReply.self, returning: [GroundReply].self) { group in
-            for query in queries { group.addTask { await query.run(jpegURL: jpegURL) } }
-            var results: [GroundReply] = []
+        // Drag endpoints use the SAME model and bytes. Keep their request order
+        // even when the destination returns first; completion order is not identity.
+        await withTaskGroup(of: (Int, GroundReply).self, returning: [GroundReply].self) { group in
+            for (slot, query) in queries.enumerated() {
+                group.addTask { (slot, await query.run(jpegURL: jpegURL)) }
+            }
+            var results: [(Int, GroundReply)] = []
             for await result in group { results.append(result) }
-            return results
+            return results.sorted { $0.0 < $1.0 }.map { $0.1 }
         }
     }
 
@@ -107,7 +111,7 @@ struct Query: Sendable {
         do {
             try Task.checkCancellation()
             // Qwen VL routinely answers in 6-13 s on a full-size screenshot;
-            // keep this under the locator's 16 s job budget but above 10 s.
+            // keep the per-request timeout below the 16 s prediction age.
             var r = URLRequest(url: endpoint, timeoutInterval: 15)
             r.httpMethod = "POST"
             r.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")

@@ -14,13 +14,14 @@ struct Desktop {
     let front: pid_t?
     private let stack: [Surface]
 
+    static let excluded: Set<String> = ["com.apple.systempreferences", "com.apple.keychainaccess",
+        "com.apple.Passwords", "com.apple.SecurityAgent", "com.apple.loginwindow", "dev.qura.desktop",
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.1password.1password"]
+
     @MainActor init() {
         let app = NSWorkspace.shared.frontmostApplication
-        let deny: Set<String> = ["com.apple.systempreferences", "com.apple.keychainaccess",
-            "com.apple.Passwords", "com.apple.SecurityAgent", "com.apple.loginwindow",
-            "com.apple.Terminal", "com.googlecode.iterm2", "com.1password.1password"]
         let me = ProcessInfo.processInfo.processIdentifier
-        if let app, let bundle = app.bundleIdentifier, !deny.contains(bundle),
+        if let app, let bundle = app.bundleIdentifier, !Self.excluded.contains(bundle),
            app.activationPolicy == .regular, app.processIdentifier != me { front = app.processIdentifier }
         else { front = nil }
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
@@ -28,7 +29,7 @@ struct Desktop {
         // Newer macOS keeps a full-screen Dock-owned backdrop at layer 20 above
         // ordinary windows. Only that backdrop is ignored; Dock menus and panels
         // keep blocking like any other non-target window.
-        let main = NSScreen.main?.frame ?? .zero
+        let main = CGDisplayBounds(CGMainDisplayID())
         stack = list.compactMap { info -> Surface? in
             guard let pid = info[kCGWindowOwnerPID as String] as? NSNumber, pid.int32Value != me,
                   let number = info[kCGWindowNumber as String] as? NSNumber,
@@ -47,14 +48,23 @@ struct Desktop {
             return surface
         }
     }
-    func covering(_ point: CGPoint) throws -> Surface {
-        guard let front, let top = stack.first(where: { $0.frame.contains(point) }),
-              top.pid == front, top.layer == 0 else { throw Problem("blocked") }
+    func foregroundSurface(on display: DisplayMap) throws -> Surface {
+        guard let front, let surface = stack.first(where: { $0.layer == 0 && $0.pid == front }),
+              surface.frame.intersects(display.quartz) else { throw Problem("focus") }
+        return surface
+    }
+    func uncovered(_ area: CGRect) throws -> Surface {
+        guard let front, !area.isEmpty,
+              let top = stack.first(where: { $0.frame.intersects(area) }),
+              top.pid == front, top.layer == 0, top.frame.contains(area) else { throw Problem("blocked") }
         return top
     }
 }
 
 @MainActor enum ClickGuard {
+    // A slow prediction is only a proposal. Refresh it once on-device after
+    // checking the original pixels, then require a separate pre-action capture.
+    static let maxPredictionAge: TimeInterval = 16
     static let maxAge: TimeInterval = 10
     static let maxReview: TimeInterval = 7
     static func eligible(_ label: String) -> Bool {
@@ -76,12 +86,19 @@ struct Desktop {
             throw Problem("ax")
         }
     }
-    static func checkWindow(_ surface: Surface, display: DisplayMap, spot: Spot) throws {
-        let target = spot.cocoa(display.cocoa)
+    static func bounds(_ points: [CGPoint]) throws -> CGRect {
+        guard let p = points.first, let q = points.last, (1...2).contains(points.count),
+              points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { throw Problem("bad_point") }
+        return CGRect(x: min(p.x, q.x) - 2, y: min(p.y, q.y) - 2,
+                      width: abs(p.x - q.x) + 4, height: abs(p.y - q.y) + 4)
+    }
+    static func checkWindow(_ surface: Surface, display: DisplayMap, area: CGRect) throws {
+        // Check the entire drag corridor, not just two endpoints.
+        let target = display.cocoaRect(area)
         guard try DisplayMap.primary() == display, display.visible.insetBy(dx: 3, dy: 3).contains(target),
-              try Desktop().covering(spot.quartz(display.quartz)) == surface else { throw Problem("stale") }
+              try Desktop().uncovered(area) == surface else { throw Problem("stale") }
         if NSApp.windows.contains(where: {
-            $0.isVisible && !$0.ignoresMouseEvents && $0.frame.insetBy(dx: -2, dy: -2).contains(target)
+            $0.isVisible && !$0.ignoresMouseEvents && $0.frame.intersects(target)
         }) { throw Problem("ownWindow") }
     }
 
@@ -95,7 +112,7 @@ struct Desktop {
             lhs.label == rhs.label && lhs.role == rhs.role && CFEqual(lhs.element, rhs.element)
         }
     }
-    static func control(at point: CGPoint, pid: pid_t) throws -> Control {
+    static func control(at point: CGPoint, pid: pid_t, action: PointerAction) throws -> Control {
         guard AXIsProcessTrusted() else { throw Problem("ax") }
         var hit: AXUIElement?
         let root = AXUIElementCreateSystemWide()
@@ -110,31 +127,21 @@ struct Desktop {
             guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
             return value
         }
-        let permitted: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton",
-                                      "AXLink", "AXDisclosureTriangle", "AXMenuButton"]
-        guard let role = attr("AXRole") as? String, permitted.contains(role),
-              (attr("AXEnabled") as? Bool) == true else { throw Problem("control") }
-        let labels = ["AXTitle", "AXDescription", "AXHelp"].compactMap { attr($0) as? String }
+        let controls: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton",
+                                     "AXLink", "AXDisclosureTriangle", "AXMenuButton"]
+        let items: Set<String> = ["AXImage", "AXStaticText", "AXCell", "AXRow", "AXListItem", "AXIcon"]
+        guard let role = attr("AXRole") as? String,
+              attr("AXSubrole") as? String != "AXCloseButton" else { throw Problem("control") }
+        let scrollArea = action.scroll != nil && ["AXScrollArea", "AXWebArea", "AXList", "AXTable"].contains(role)
+        guard controls.contains(role) || (action != .click && items.contains(role)) || scrollArea,
+              controls.contains(role) ? (attr("AXEnabled") as? Bool == true) : (attr("AXEnabled") as? Bool != false)
+        else { throw Problem("control") }
+        var labels = ["AXTitle", "AXDescription", "AXHelp"].compactMap { attr($0) as? String }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if labels.isEmpty, scrollArea { labels.append("滚动区域") }
         guard let label = labels.first, label.count <= 48, !label.contains("\n"),
               eligible(labels.joined(separator: " ")), Bar.canShowControl(label) else { throw Problem("control") }
         return Control(element: item, role: role, label: label)
     }
 
-    /// Called synchronously on the main actor, only after a local button release,
-    /// re-capture, identical patch, same AX identity, window and action generation.
-    static func post(at p: CGPoint, deadline: TimeInterval) throws {
-        guard now() < deadline, AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,
-              NSEvent.modifierFlags.intersection([.option, .command, .shift, .control]).isEmpty,
-              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
-                                 mouseCursorPosition: p, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
-                               mouseCursorPosition: p, mouseButton: .left) else { throw Problem("blocked") }
-        for event in [down, up] {
-            event.flags = []
-            event.setIntegerValueField(.mouseEventClickState, value: 1)
-        }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-    }
 }

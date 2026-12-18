@@ -1,0 +1,17 @@
+name: Qura macOS offline
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash dev.sh doctor
+      - run: bash dev.sh test
+      - run: bash dev.sh lab demo

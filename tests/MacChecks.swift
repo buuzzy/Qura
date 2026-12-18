@@ -24,6 +24,10 @@ private struct CheckFailure: Error {
     }
     static func coordinates() throws {
         let map = layout(1512, 982)
+        let dock = DisplayMap(id: map.id, quartz: map.quartz, cocoa: map.cocoa,
+                              visible: map.visible.insetBy(dx: 0, dy: 30), scale: map.scale)
+        try check(map != dock && map.sameGeometry(as: dock), "Dock does not move display pixels")
+        try check(!map.sameGeometry(as: layout(1512, 982, scale: 1)), "changed scale")
         guard let spot = Spot(500, 250), let edge = Spot(1000, 1000) else { throw CheckFailure(name: "spot") }
         try check(Spot(0, 0) == nil && Spot(-1, 1) == nil && Spot(1, 1001) == nil, "invalid coordinates")
         try check(spot.quartz(map.quartz) == CGPoint(x: 756, y: 245.5), "Quartz point")
@@ -130,6 +134,78 @@ private struct CheckFailure: Error {
             try check(!ClickGuard.eligible(unsafe), "sensitive label")
         }
         try check(ClickGuard.eligible("打开侧栏"), "plain label")
+        try check(AppScope.simpleButton("AXButton", "返回", "返回按钮"), "navigation")
+        try check(!AppScope.simpleButton("AXButton", "发送", "发送"), "no quick send")
+        try check(!AppScope.simpleButton("AXButton", "返回", "前进"), "wrong target")
+        try check(!AppScope.simpleButton("AXLink", "返回", "返回"), "no quick links")
+    }
+    @MainActor static func activityChecks() throws {
+        try check(WindowChoice.unique("游记", in: ["工作", "旅行游记"]) == 1, "unique window")
+        try check(WindowChoice.unique("Book", in: ["book one", "BOOK two"]) == nil, "ambiguous title")
+        try check(WindowChoice.unique("不存在", in: ["工作"]) == nil, "missing title")
+        try check(WindowChoice.unique("项目", in: Array(repeating: "项目", count: 13)) == nil, "window limit")
+        try check(FieldEntry.accepts("春日笔记"), "plain text")
+        for text in ["", "a\nb", "a\u{202E}b", "密码", "ＰＡＳＳＷＯＲＤ", "123456", "a@b.cn", String(repeating: "界", count: 121)] {
+            try check(!FieldEntry.accepts(text), "reject sensitive or multiline input")
+        }
+        try check(FieldEntry.permits(role: "AXTextField", subrole: "AXSearchField", labels: "搜索", search: true), "search role")
+        try check(!FieldEntry.permits(role: "AXTextField", subrole: "AXSecureTextField", labels: "标题", search: false), "secure field")
+        try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "地址栏", search: false), "address field")
+        try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "标题", search: true), "not search")
+        try check(ActivityEvent.Stage.observation("entered") == .entered, "field readback")
+        try check(ActivityEvent.Stage.observation("navigated") == .navigated, "navigation readback")
+        let id = UUID()
+        func event(_ stage: ActivityEvent.Stage) -> ActivityEvent {
+            ActivityEvent(localID: id, step: 2, action: "单击 · 数字七", stage: stage)
+        }
+        var log = ActivityLog(mode: .compact)
+        try check(log.append(event(.locating)), "first activity")
+        try check(!log.append(event(.locating)), "no duplicate callback")
+        log.pause()
+        try check(!log.paused && log.mode == .compact, "compact follows latest")
+        log.select(.expanded); log.pause()
+        for stage: ActivityEvent.Stage in [.review, .checking, .posted, .observing, .changed, .waiting] {
+            try check(log.append(event(stage)), "distinct stages")
+        }
+        try check(log.paused && log.unread == 6, "reading position stays paused")
+        try check(log.entries.map { $0.event.stage } == [.locating, .review, .checking, .posted, .observing, .changed, .waiting], "activity order")
+        log.follow()
+        try check(!log.paused && log.unread == 0, "return to latest")
+        log.select(.hidden)
+        try check(log.append(event(.interrupted)), "hidden activity retained locally")
+        try check(log.mode == .hidden && log.entries.last?.event.stage == .interrupted, "no reopen on interrupt")
+        log.select(.compact)
+        try check(log.append(event(.cancelled)), "cancel stage")
+        try check(log.mode == .compact && log.entries.last?.event.stage == .cancelled, "stay compact on update")
+        for i in 0...ActivityLog.limit {
+            _ = log.append(ActivityEvent(localID: UUID(), step: nil, action: String(i), stage: .preview))
+        }
+        try check(log.entries.count == ActivityLog.limit && log.entries.first?.event.action == "1", "bounded activity")
+        try check(ActivityEvent.Stage.observation("posted") == .unknown, "posted is not success")
+        try check(ActivityEvent.Stage.observation("window_changed") == .otherChange, "window observation")
+        try check(ActivityEvent.Stage.observation("focused") == .focused, "verified window")
+        try check(ActivityEvent.Stage.observation("unchanged") == .unchanged, "unchanged observation")
+        try check(ActivityEvent.label("数字 7 按钮") == "数字 7 按钮", "ordinary activity label")
+        for value in ["密码", "a@b.test", "file:///private", "API Key", "１２３４５６", "A\nB", "A\u{202e}B"] {
+            try check(ActivityEvent.label(value) == "（内容已隐藏）", "redacted activity")
+        }
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let bar = CGRect(x: 542, y: 700, width: 356, height: 176)
+        let answers = CGRect(x: 500, y: 270, width: 440, height: 420)
+        let corridor = CGRect(x: 900, y: 0, width: 540, height: 900)
+        let size = CGSize(width: 352, height: 344)
+        guard let rect = ActivityLog.placement(size: size, anchor: bar, screen: screen, excluding: [answers, corridor])
+        else { throw CheckFailure(name: "activity placement") }
+        try check(screen.contains(rect) && !bar.intersects(rect) && !answers.intersects(rect) && !corridor.intersects(rect), "avoid panels and drag path")
+        try check(ActivityLog.placement(size: size, anchor: bar, screen: screen, excluding: [screen]) == nil, "yield to target")
+        let locator = Locator()
+        var stages: [ActivityEvent.Stage] = []
+        locator.activity = { stages.append($0.stage) }
+        locator.hint("bad_tool")
+        locator.resetSession(); locator.recordStop(.cancelled)
+        locator.pageReady("retired"); locator.pageEnd(completed: true)
+        locator.points(["id": "retired"]); locator.clear("retired")
+        try check(stages == [.rejected], "no events after session reset for late replies")
     }
     static func images() async throws {
         let board = try LabBoard.image()
@@ -143,6 +219,24 @@ private struct CheckFailure: Error {
         ctx.fill(CGRect(x: 0, y: 0, width: 2880, height: 1800))
         guard let black = ctx.makeImage() else { throw CheckFailure(name: "bitmap") }
         let changed = Still(image: black, display: screen, taken: 1)
+        var gate = FrameGate()
+        let ticket = gate.ticket(at: 0) ?? -1
+        gate.reserve()
+        try check(gate.ticket(at: 1) == nil, "reserved frame")
+        gate.release(feedbackAt: 1)
+        try check(gate.ticket(at: 1.9) == nil && !gate.commit(ticket, at: 2), "old capture after feedback")
+        var run = PageRun(goal: "打开计算器", call: "one", response: nil, time: 0)
+        try check(run.advance(observation: "unknown", frame: changed, spots: [], time: 1) == nil, "unverified app")
+        guard let key = run.advance(observation: "focused", frame: changed, spots: [], time: 1),
+              let step = PageStep(["index": 2, "key": key, "goal": run.goal]) else { throw CheckFailure(name: "verified app") }
+        try check(run.consume(step, call: "two", response: nil, time: 2), "consume focus key")
+        try check(!run.consume(step, call: "three", response: nil, time: 2), "no replay")
+        let fresh = Still(image: black, display: screen, taken: 3)
+        try check(run.consistent(fresh, spots: [spot], action: .click), "first pointer after switch")
+        try check(!run.consistent(Still(image: board, display: screen, taken: 3), spots: [spot], action: .click), "changed target")
+        try check(run.advance(observation: "entered", frame: fresh, spots: [], time: 3) == nil, "missing input point")
+        try check(run.advance(observation: "navigated", frame: fresh, spots: [spot], time: 3) == nil, "navigation cannot have pointer")
+        try check(run.advance(observation: "entered", frame: fresh, spots: [spot], time: 3) != nil, "verified field")
         try check(reference.agrees(with: reference, at: spot), "same uncompressed patch")
         try check(!reference.agrees(with: changed, at: spot), "different uncompressed patch")
         let b64 = try await Still.jpeg(board, detail: true)
@@ -190,9 +284,17 @@ private struct CheckFailure: Error {
         do {
             guard CommandLine.arguments.count == 2 else { throw CheckFailure(name: "build directory argument") }
             let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+            var replies = AnswerLog()
+            let long = String(repeating: "段落\n", count: 301)
+            replies.append(1, long); replies.append(1, " 结尾")
+            guard replies.entries.first?.text == long + " 结尾" else { throw CheckFailure(name: "caption assembly") }
+            for id in 2...51 { replies.append(id, "回答") }
+            replies.append(1, "迟到")
+            guard replies.entries.count == 50, replies.entries.first?.id == 2, replies.entries.last?.text == "回答" else { throw CheckFailure(name: "caption retention") }
             try coordinates()
             try cliAndSettings()
             try cancellations()
+            try activityChecks()
             try await images()
             try pcm()
             // End to end: generated JPEG -> isolated Python child -> simulated
