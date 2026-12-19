@@ -554,6 +554,15 @@ class DesktopTests(unittest.TestCase):
             self.assertIsNone(self.e.pending)
             self.assertIsNone(self.e.page_task)
 
+    def test_voice_locate_tool_is_marker_only(self):
+        from core import realtime
+        tools = {t['name']: t for t in realtime.functions(True, desktop=True)}
+        props = tools['locate_target']['parameters']['properties']
+        self.assertEqual(props['action']['enum'], ['point'])
+        self.assertNotIn('destination', props)
+        legacy = {t['function']['name']: t['function'] for t in realtime.functions(False, desktop=True)}
+        self.assertIn('click', legacy['locate_target']['parameters']['properties']['action']['enum'])
+
     def test_voice_task_delegates_and_reports_completion(self):
         first = self.step('t1', name='task', goal='打开文本编辑，新建空白文稿并写入春天的花园')
         task, = [e for e in first if e['type'] == 'task']
@@ -957,12 +966,15 @@ class DesktopTests(unittest.TestCase):
         self.e.handle(dict(type='answers', id=first['id'], entries=[entry]))
         self.e.handle(dict(type='finish', id=first['id'], status='preview_only'))
         self.e.handle(dict(type='text', text='现在点击刷新按钮'))
-        fresh, = self.step('second', name='locate_target', action='click', target='刷新按钮')
-        self.assertEqual(fresh['type'], 'capture')
-        self.assertNotEqual(first['id'], fresh['id'])
+        # A live follow-up must not click through the marker tool: actions are
+        # delegated to the host task runner instead.
+        blocked = self.step('second', name='locate_target', action='click', target='刷新按钮')
+        self.assertFalse(any(m['type'] in ('capture', 'native') for m in blocked))
+        self.assertIsNone(self.e.pending)
+        self.assertIn('use_task', str(blocked))
         self.assertFalse(self.e.handle(dict(type='answers', id=first['id'], entries=[entry])))
-        self.assertFalse(self.e.pending.valid_points)
-        self.assertIn('rejected', str(self.feedback(fresh, obs='changed')))
+        task = self.step('third', name='task', goal='点击刷新按钮')
+        self.assertTrue(any(m['type'] == 'task' for m in task))
 
     def test_takeover_during_step_gap_invalidates_all_continuations(self):
         self.feedback(self.step()[0])

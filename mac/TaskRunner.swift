@@ -29,7 +29,6 @@ import Foundation
         let deadline = now() + Self.maxSeconds
         runScope = AppScope(discover: true)
         runBinding = nil
-        planner = PlannerClient()
         task = Task { [weak self] in
             guard let self else { return }
             let result = await self.loop(goal: goal, source: source, prefs: prefs, deadline: deadline, token: token)
@@ -594,12 +593,17 @@ struct Command {
             Trace.log("task.planner_model", ["model": flash, "listed": available.count])
             return flash
         }
-        guard let first = available.first else {
-            throw TaskRunner.Failure(message: "没有可用的规划模型")
+        // Listing is only a capability probe. A transient failure must not block
+        // the task: fall back to the known planner model and let the request
+        // itself decide (with its own retries).
+        if let first = available.first {
+            cached = first
+            Trace.log("task.planner_model", ["model": first, "listed": available.count])
+            return first
         }
-        cached = first
-        Trace.log("task.planner_model", ["model": first, "listed": available.count])
-        return first
+        cached = Self.preferred[0]
+        Trace.log("task.planner_model", ["model": Self.preferred[0], "listed": 0, "fallback": true])
+        return Self.preferred[0]
     }
 
     func next(context: String, jpeg: String) async throws -> String {

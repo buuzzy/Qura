@@ -658,6 +658,10 @@ class Engine:
             return out + [event('native', id=self.pending.uid, app=app, action=args['action'],
                                 callID=uid, responseID=self.codec.response_id)]
         action = args.get('action') if isinstance(args, dict) else None
+        if self.codec.desktop and getattr(self.codec, 'gemini', False) and action != 'point':
+            # The live voice model only marks targets; actions are delegated
+            # to host tasks, never executed as loose locator clicks.
+            return self.abandon(notify=False) + self.reply(call, 'rejected', False, dict(reason='use_task'))
         fields = {'target', 'action', 'destination'} if action == 'drag' else {'target', 'action'}
         if (not isinstance(args, dict) or set(args) != fields or
                 (action != 'point' and (self.codec.page or action not in GESTURES))):

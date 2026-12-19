@@ -687,7 +687,7 @@ class Sessions(unittest.TestCase):
     def test_takeover_fences_late_tools_even_at_current_epoch(self):
         commands = [dict(type='open', protocol='bidi', model='future/unknown', desktop=True, epoch=6),
                     dict(type='remote', payload={'setupComplete': {}}, epoch=6),
-                    dict(type='remote', payload=google_tool('first'), epoch=6),
+                    dict(type='remote', payload=google_tool('first', action='point'), epoch=6),
                     dict(type='takeover', epoch=7),
                     dict(type='answers', entries=[], id='1', epoch=6),
                     dict(type='text', text='只解释', epoch=7),

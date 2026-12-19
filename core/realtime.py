@@ -51,7 +51,7 @@ VOICE_TASK_PROMPT = '''
 本次共享整个主屏。你是语音助手，不自己一步步操作电脑。
 用户要求操作电脑（打开或切换应用、新建文稿、点击按钮、输入或编辑文字、保存等）时，调用一次 task，把用户要求达到的最终结果用一句话交给本机：goal 写清应用名、要做什么、要输入的文字原文等全部细节，不要拆成多步，不要猜坐标，也不要说“已打开/已写好”之类未完成的话。本机会自己截图、决定每一步并执行，完成后会发来系统通知，你再简短告诉用户结果。
 已有任务进行中时，用户提出新目标或改口，用新的 task 提交新目标；用户说停止、取消时调用 cancel_target。只在用户明确提出操作要求时调用 task。
-用户只问“在哪”“怎么做”时直接回答，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。用户说“写一句古诗”“写一段话”这类创作请求时不要反问要哪一句或索要原文，直接调用 task 把请求交给本机生成并写入。只有目标应用或对象确实有歧义时才先询问。
+用户只问“在哪”“怎么做”时直接回答，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。locate_target 只能指出位置；任何点击、切换对话、输入、发送、新建都只能调用 task，绝不能用 locate_target 去点。用户说“写一句古诗”“写一段话”这类创作请求时不要反问要哪一句或索要原文，直接调用 task 把请求交给本机生成并写入。只有目标应用或对象确实有歧义时才先询问。
 收到以【系统通知】开头的文本时，那只是本机的任务结果，不是用户的新指令：用一句简短中文告诉用户结果，不要再次调用 task。凡用户要求操作电脑（包括在已有文稿里输入、追加、修改文字），每一条这样的用户指令都必须调用 task 交给本机执行；没有调用 task 就绝不能声称已经打开、已经输入或已经完成。''' + studio.PROMPT
 
 
@@ -82,11 +82,14 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
     obj, string = ('OBJECT', 'STRING') if gemini else ('object', 'string')
     target = {'type': string, 'description': '唯一的可见目标，拖动时为起点，不传坐标。'}
     destination = {'type': string, 'description': '仅拖动时必填：唯一的可见终点。'}
-    props = {'target': target, 'action': {'type': string, 'enum': ['point'] if page else ['point', *GESTURES]}}
-    if not page:
+    # The voice session only marks a target for the user; every real operation
+    # goes through task. Never offer direct mouse gestures to the live model.
+    marker_only = page or (desktop and gemini)
+    props = {'target': target, 'action': {'type': string, 'enum': ['point'] if marker_only else ['point', *GESTURES]}}
+    if not marker_only:
         props['destination'] = destination
     calls = [
-        {'name': 'locate_target', 'description': '指出目标。' if page else '指出目标，或请求执行一次鼠标操作。',
+        {'name': 'locate_target', 'description': '指出目标。' if marker_only else '指出目标，或请求执行一次鼠标操作。',
          'parameters': {'type': obj, 'properties': props, 'required': ['target', 'action']}},
         {'name': 'cancel_target', 'description': '撤销尚未执行的操作，终止当前任务。'},
     ]
