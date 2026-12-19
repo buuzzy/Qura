@@ -1,0 +1,106 @@
+# 验收问题台账（round-01）
+
+> 规则：本轮验收**只记录、不改代码**；全部用例跑完后按本台账逐项修复。
+> 每条包含：现象与日志证据、**背景原因（代码位置）**、**预期改法**、验收标准。
+> 修复时同步在对应条目下补充实际 commit 与回归结果。
+
+## Q-01 任务级确认缺失：同一任务后续点击仍逐次确认（用户重点反馈）
+
+- **来源**：T02（用户明确反馈：“觉得应该直接点击无需用户确认。如果每次点击任务都要用户确认，软件没有太大价值”）
+- **优先级**：高（直接影响产品价值）
+- **现象与日志**：T02 中打开计算器后，点击「数字 7」弹出「核对落点和控件（控件：7 / 数字7按键）」要求二次确认（`prompt needsConsent=true`，`activity 等待你确认`）。用户期望任务确认一次后，同一授权任务内后续点击直接执行。
+- **背景原因**：
+  1. `mac/Locator.swift` 的单步鼠标路径（`capture` → `locateReview` → `Approval`）对每次 `locate_target` 点击都弹确认，这是安全设计（普通单步请求需确认）。
+  2. 正常 `desktop_step`/`page_step` 任务的后续步骤本应免逐次确认，但 T02 中任务在 10:03:30 被语音打断清空（见 Q-02），模型退回单步 `locate_target click`，于是又触发单步确认。
+  3. 产品层缺少“任务级确认一次，覆盖授权应用/授权页面内的后续鼠标与输入步骤（危险动作除外）”的明确策略实现。
+- **预期改法**：
+  - 在首次确认 `page_task`/`desktop_step` 任务时，把确认范围明确为“本次任务（≤8 步/90 秒）内、对已授权应用/框选页面、使用既有鼠标与输入能力的步骤”；后续普通 `click / double_click / right_click / hover / scroll / drag / type_text / search` 不再逐次弹确认（或提供“本任务不再确认”选项）。
+  - 保留高风险确认：`close_tab`（除非授权时勾选免确认）、`close_window`、导航（`go_back/go_forward`，除非勾选 quick）、非授权应用、越出框选区域、敏感文本。
+  - 单步（无任务）路径仍保持逐次落点确认，避免安全回退。
+- **验收标准**：授权计算器后一个任务“打开计算器，点击数字 7”只需首次「确认开始」一次；点击 7 直接执行不再弹确认；`activity` 中第 2 步无 `等待你确认`，日志无二次 `prompt needsConsent`；关闭标签/窗口仍会要求确认。
+
+## Q-02 语音打断无差别取消整个进行中任务
+
+- **来源**：T02（日志 10:03:30）
+- **优先级**：高
+- **现象与日志**：第 1 步完成后（`core.page_ready`），用户开口说话触发 `core.interrupt`，引擎 `abandon()` 同时清掉 `page_task`，时间轴显示「语音打断，已停止后续操作」，`core.page_end completed=false`；随后模型退化为单步 `locate_target click`（不再带 `step`），二次确认问题随之出现（Q-01）。活动记录显示模型随后还按旧 key 尝试 `desktop_step` 触发 `bad_tool`（Q-03）。
+- **背景原因**：
+  - `core/realtime.py` `_ali`：`input_audio_buffer.speech_started` 一律返回 `interrupt`/`turn_cancelled`；`_google`：`voiceActivity ACTIVITY_START` 与 `content.interrupted` 都返回 `interrupt`，**不区分“用户刚开始说话/补充指令”还是“明确打断当前播放”**。
+  - `core/engine.py` `remote()`：`elif kind == 'interrupt': out += [info] + self.abandon()`，`abandon()` 无条件把 `pending` 与 `page_task` 一起清零；`step()`/`complete()` 的每步 `next_key` 依赖 `page_task`，清掉后任务不可恢复。
+  - `mac/Controller.swift` 收到 `interrupt` 固定执行 `audio.interrupt(); bar.answers.hide(); locator.reset(); restore()`，同样不区分任务是否进行中。
+- **预期改法**：
+  - 打断语义分层：`voiceActivity` 起音仅用于音频/VAD 层（停掉当前播放或标记用户说话），不应直接 `abandon()` 一个正在等待确认/执行的多步任务；真正取消任务只由 `cancel_target`、停止按钮、紧急快捷键 `Ctrl+Opt+Q`、超时/步数上限、窗口或作用域校验失败触发。
+  - 若用户在任务进行中说出新指令，应让模型基于当前任务上下文处理（继续、修改或显式 `finish`/`cancel_target`），而不是静默销毁任务。
+  - 保留“播放中被用户真实插话打断”的体验：仅当有音频在播或单步任务时可即时 flush 播放。
+- **验收标准**：执行“打开计算器，点击数字 7”第 1 步后，用户开口补充“点一下七”不会出现 `page_end completed=false` / 「语音打断，已停止后续操作」；任务继续进入第 2 步；而明确说“取消/停”或按停止/快捷键时任务被取消且不再执行。
+
+## Q-03 任务取消后的旧 key 触发 `bad_tool`，提示不友好
+
+- **来源**：T02（日志 10:03:41 `core.hint code=bad_tool`、`activity 操作请求 请求被拒绝`、`notice 已忽略无效工具请求`）
+- **优先级**：中
+- **现象与日志**：任务被取消后，模型携带旧上下文发起 `desktop_step`，引擎按 `step` 校验/`bad_tool` 拒绝；用户看到“请求被拒绝 / 已忽略无效工具请求”，模型也得不到可解释的失败原因去修正。
+- **背景原因**：
+  - `core/engine.py` `remote()` 对 `hint(code='bad_tool')` 会 `self.abandon() + [info]`；`realtime.py` `_google` 等对无法归属当前回合的工具调用/hint 返回 `bad_tool`。`step()` 依赖 `page_task.key` 一次性校验，任务被取消后任何旧 `desktop_step` 都落入拒绝路径。
+  - 拒绝回复使用 `resume=False`（`reject()` / `abandon()`），模型没有机会解释或改正。
+- **预期改法**：
+  - `desktop_step` 在无活动 `page_task` 或 key 过期时，回传结构化失败结果（如 `status=rejected`, `reason=task_ended/stale_key`）而不是只发通用 `hint bad_tool`；Prompt 明确“无 next_key 即结束，不自行重试”。
+  - 对已取消任务的迟到调用静默忽略或仅记内部日志，不向用户弹“请求被拒绝”干扰文案。
+- **验收标准**：取消任务后不再出现 `core.hint bad_tool` 与“已忽略无效工具请求”；模型回复自然结束（说明已取消），不再尝试续跑旧步骤。
+
+## Q-04 点击成功后本机观测为 `unchanged`（局部像素窗口过窄）
+
+- **来源**：T02（10:03:40 `ui.finish status=posted observation=unchanged`、`notice 已发出操作 · 落点附近无明显变化`）
+- **优先级**：中
+- **现象与日志**：计算器点击数字 7 后界面确实显示 7，但落点附近的像素对比窗口（`Screen.swift` `Still.patch(around spot)`，96 pt 方形）没有覆盖远处显示区，本机返回 `unchanged`；提示可能让模型与用户误以为未生效，模型可能回答“不确定/没变化”。
+- **背景原因**：`mac/Screen.swift` `Still.observation(after:spots:)` 只在落点周边做未压缩像素比较；`core/engine.py` `finish()` 将 `observation` 传给模型与字幕状态。对于“点按数字键 → 顶部显示区更新”这类合理交互，变化在窗口其他区域。
+- **预期改法**：
+  - 观测分两层：保留落点局部变化判定（用于快速确认点击位置正确），增加窗口级/全屏级的轻量差异摘要（例如分块差分数或“其他区域有变化”）并在结果里提供 `window_changed` 或区域提示，由模型结合任务语义判断。
+  - 调整文案：`unchanged` 改为“落点附近未见变化，其他区域可能有变化”，避免误导为失败；同时保证 `changed` 仍只作为“附近变化”证据、不宣称业务成功。
+  - 为计算器点击、表单输入等场景补离线快照/像素单测。
+- **验收标准**：计算器点击 7 后本机观测不再只给 `unchanged`（或模型能收到“显示区/其他区域变化”线索），模型能正确描述结果；安全语义不放松（无变化不重试、不自动改目标）。
+
+## Q-05 应用选择器易误选（Home.app），授权对象展示不够醒目
+
+- **来源**：T02（10:02:06 `session.start apps=["Home.app"]`，7 秒后手动停止；随后改为 `Calculator.app`）
+- **优先级**：低
+- **背景原因**：`mac/AppScope.swift` `choose(clicks:)` 使用 `NSOpenPanel`，允许多选 `.app` 且只显示面板列表；开始共享后状态栏只显示“应用已授权”，不展示已选应用名称；易误选同名/相邻应用。
+- **预期改法**：授权前弹二次确认列出选中的应用名称与图标（或至少在悬浮条/菜单显著展示已授权应用）；提供快速重新编辑授权应用列表的入口（无需停止共享）。
+- **验收标准**：选错应用时能在开始前从确认摘要发现并改正；开始后可见当前授权应用名。
+
+## Q-06 `core.interrupt` 来源不可观测；空队列打断仍清播放/隐藏字幕
+
+- **来源**：T01（2 次 `core.interrupt` 均为开口起音，未播放音频，见 `T01.trace.jsonl`）
+- **优先级**：低（可观测性/体验细节）
+- **背景原因**：`core/realtime.py` `_google` 将 `voiceActivity ACTIVITY_START` 与 `content.interrupted` 都映射为不带字段的 `interrupt`；`mac/Controller.swift` 收到后无论是否有播放/任务都执行 `audio.interrupt()`、`bar.answers.hide()`、`locator.reset()`。`audio.interrupt()` 在队列为 0 时不产生日志，难以判断是否真正截断。
+- **预期改法**：事件携带 `source`（`activity`/`interrupted`）与当时 `queued` 帧数（或由音频层回传是否实际有播放）；仅在播放非空时 flush 音频与隐藏字幕；`locator.reset()` 仅在有活动单步任务时执行。
+- **验收标准**：`trace.jsonl` 能直接区分起音与真实打断；Qura 未说话时用户开口不触发多余的播放清理与字幕隐藏。
+
+## Q-07 验收日志空闲噪声
+
+- **来源**：T01 / T02 日志（启动与每次空闲点击麦克风前出现 `session.halt(reason=reset, phase=idle)` + `session.close`）
+- **优先级**：低
+- **背景原因**：`Controller.halt()` 不判断当前是否真有会话即记录日志；`start()` 第一行 `halt()`、启动导航等路径都会调用。
+- **预期改法**：`phase == .idle` 且无活动 source/locator 任务时跳过 `session.halt/close` 记录；或把 `reset` 与真实停止区分（debug 级别）。
+- **验收标准**：trace 中每次用例只有一次 `session.halt`（停止共享）与对应 `session.close`。
+
+## Q-08 长回答与上限边界未被覆盖
+
+- **来源**：T01 观察（最长单段约 16 秒，未触发 120 秒积压上限与 10 分钟共享上限）；代码 `Audio.swift` 上限 120 秒、`Controller` watchdog 600 秒
+- **优先级**：中（待补测试用例）
+- **预期改法/后续测试**：追加用例覆盖 25–40 秒连续回答、超时停止、积压边界（模拟或真机）；评估 120 秒上限的提示是否应更温和（如自动降速/暂停而非直接停共享）。
+- **验收标准**：长回答不触发误停，真正失控时提示明确且停止干净。
+
+## Q-09 音频配置变化后重启引擎的播放连续性（代码审查观察）
+
+- **来源**：T02 日志（10:02:08 `audio.config_change running=false age=0.27` → 10:02:10 `audio.config_restarted`）与 T02 后续会话（10:03:55 同样发生）；功能测试正常但存在理论风险
+- **优先级**：低（待真机设备切换用例验证）
+- **背景原因**：`mac/Audio.swift` 在启动 2.5 秒内收到 `AVAudioEngineConfigurationChange` 时等待后调用 `audio.start()` 重启引擎；`AVAudioPlayerNode` 已调度但未播放的 buffer 在引擎重启后可能需要重新 `play()`，本次因启动早期尚无播放所以未暴露。
+- **预期改法**：重启成功后确保 `player.play()` 重新启动，并核对播放队列计数与实际播放状态；若在播放中发生真实设备切换则按既有策略停止并提示重开。
+- **验收标准**：启动阶段路由抖动后音频立即正常（已通过）；耳机↔外放切换用例中无静音/重复播放。
+
+## 修复顺序建议（待全部用例跑完后）
+
+1. Q-01（任务级确认）+ Q-02（打断语义）——两者强耦合，T02 中同时出现，先改。
+2. Q-03（旧 key 提示）+ Q-04（观测策略）。
+3. Q-05、Q-06、Q-07（交互/可观测性细节）。
+4. Q-08、Q-09（边界与设备切换验证后处理）。
