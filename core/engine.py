@@ -241,9 +241,11 @@ class Engine:
             return self.abandon() + [event('dismiss')] + self.reply(call, 'cancelled', False)
         if name in ('page_step', 'desktop_step'):
             return self.step(call, args)
-        if self.page_task or (self.codec.page and name == 'app_action'):
+        if self.page_task:
             return self.reject(call, 'step')
         if name == 'app_action':
+            if not self.codec.desktop:
+                return self.reject(call, 'step')
             if (not isinstance(args, dict) or set(args) != {'app', 'action'} or
                     args['action'] not in APP_ACTIONS or not isinstance(args['app'], str) or
                     not re.fullmatch(r'[\w -]{1,64}', args['app']) or not args['app'].strip()):

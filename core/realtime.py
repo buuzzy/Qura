@@ -68,7 +68,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
         calls.append({'name': 'desktop_step' if desktop else 'page_step',
                       'description': '在授权应用之间逐步操作。' if desktop else '在框选的本地页面执行一步，或结束任务。',
                       'parameters': {'type': obj, 'properties': step, 'required': ['action', 'key']}})
-    if not page:
+    if desktop:
         calls.append({'name': 'app_action', 'description': '仅操作本次授权的应用或前台窗口。',
                       'parameters': {'type': obj, 'properties': {
                           'app': {'type': string, 'description': '指定应用名；网页导航和关闭可用“当前”。'},
@@ -108,9 +108,14 @@ class Codec:
         if page and desktop:
             raise ValueError('conflicting_scope')
         self.page, self.desktop = page, desktop
-        self.prompt = PROMPT + (PAGE_PROMPT if page else DESKTOP_PROMPT)
+        # Plain microphone sessions have no application authority: never show
+        # them desktop tools or desktop instructions to the model.
         if desktop:
             self.prompt = PROMPT + TASK_PROMPT + STEP_PROMPT
+        elif page:
+            self.prompt = PROMPT + PAGE_PROMPT
+        else:
+            self.prompt = PROMPT
         if model not in GEMINI + OMNI:
             raise ValueError('bad_live_model')
         self.model = model

@@ -125,6 +125,7 @@ if [ ! -x "$APP/Contents/MacOS/Qura" ] || [ ! -f "$OUT/native.sha256" ] || [ "$(
   fi
   printf '%s\n' "$SIGN" > "$OUT/last-sign-id"
   printf '%s\n' "$STAMP" > "$OUT/native.sha256"
+  rm -rf -- "$STAGE"
   printf '原生应用已构建：%s\n' "$APP"
 else
   /usr/bin/codesign --verify --strict "$APP"

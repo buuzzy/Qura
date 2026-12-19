@@ -52,6 +52,22 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(done['completed'])
         self.assertIsNone(self.e.page_task)
 
+    def test_plain_mode_never_exposes_desktop_tools(self):
+        for flags, expected in (({}, ['locate_target', 'cancel_target']),
+                                ({'page': True}, ['locate_target', 'cancel_target', 'page_step'])):
+            e = Engine()
+            setup, = e.handle(dict(type='open', model=GEMINI[0], **flags))
+            decls = setup['payload']['setup']['tools'][0]['functionDeclarations']
+            self.assertEqual([d['name'] for d in decls], expected)
+            prompt = setup['payload']['setup']['systemInstruction']['parts'][0]['text']
+            self.assertNotIn('app_action', prompt)
+            self.assertNotIn('desktop_step', prompt)
+            e.remote({'setupComplete': {}})
+            out = e.remote(dict(toolCall=dict(functionCalls=[dict(
+                id='x', name='app_action', args=dict(app='Edge', action='open_app'))])))
+            self.assertIsNone(e.pending)
+            self.assertNotIn('native', [m['type'] for m in out])
+
     def test_desktop_requires_explicit_mode(self):
         for page in (False, True):
             self.e.handle(dict(type='open', model=GEMINI[0], page=page))
@@ -258,7 +274,7 @@ class DesktopTests(unittest.TestCase):
 class NativeTests(unittest.TestCase):
     def setUp(self):
         self.e = Engine()
-        self.e.handle(dict(type='open', model=GEMINI[0]))
+        self.e.handle(dict(type='open', model=GEMINI[0], desktop=True))
         self.e.remote({'setupComplete': {}})
 
     def call(self, uid='a', **args):
@@ -301,7 +317,7 @@ class NativeTests(unittest.TestCase):
         self.assertIsNone(self.e.pending)
 
     def test_qwen(self):
-        self.e.handle(dict(type='open', model=OMNI[0]))
+        self.e.handle(dict(type='open', model=OMNI[0], desktop=True))
         for kind in ['session.created', 'session.updated', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
             self.e.remote(dict(type=kind))
         self.e.remote(dict(type='response.created', response=dict(id='r')))
