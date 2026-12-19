@@ -763,14 +763,16 @@ struct PointerPlan {
                 let text = "任务：\(step.goal)\n\(title) · \(name)\(context)\n最多 \(PageRun.desktopLimit) 步 / \(PageRun.desktopSeconds) 秒"
                 let until = min(now() + 15, pageRun?.deadline ?? .infinity)
                 if step.index == 1 || selecting || !scope.allowsTask(entry) {
-                    let approvalEnd = min(until, now() + ClickGuard.maxReview)
                     let policy = background
                         ? "本任务内只在后台使用该窗口的原生控件点击和空框输入，不移动鼠标、不切换前台。不按回车，输入可能即时联网。可随时接管。"
                         : "本任务内可在此应用连续导航、点击普通控件、悬停、滚动及填写空框。不按回车，输入可能即时联网。可随时接管。"
-                    try reviewApp(current, entry: entry, text: text + "\n" + policy, until: approvalEnd) { [weak self, weak current] in
-                        guard let self, let current else { return }
-                        self.executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until)
-                    }
+                    // A spoken task starts immediately; the app is granted for
+                    // this task only and is not remembered across tasks.
+                    scope.grant(entry, remember: false)
+                    scope.approveTask(entry)
+                    Trace.log("task.auto", ["action": action, "app": name, "step": step.index])
+                    show(step.index == 1 ? "开始桌面任务" : "开始应用操作", text + "\n" + policy, nil)
+                    executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until)
                 } else {
                     executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until)
                 }
@@ -800,12 +802,14 @@ struct PointerPlan {
             } else { throw Problem("bad_tool") }
             current.reviewing = true
             let until = now() + ClickGuard.maxReview
-            if fresh || command?.action.needsApproval(scope) == true {
+            if command?.action.needsApproval(scope) == true {
                 let warning = command?.action == .closeTab || command?.action == .closeWindow ? "\n可能丢失未保存的内容。" : ""
                 try reviewApp(current, entry: entry, text: text + warning, until: until) { [weak self, weak current] in
                     if let current { self?.executeNative(current, command: command, action: action, name: name, text: text, until: until) }
                 }
             } else {
+                // Opening or using a discovered app needs no per-task click.
+                if fresh { scope.grant(entry, remember: false) }
                 executeNative(current, command: command, action: action, name: name, text: text, until: until)
             }
         } catch { fail(current, problemCode(error), status: "rejected") }
@@ -889,9 +893,30 @@ struct PointerPlan {
                 }
                 current.activating = false
                 current.source?.stream.reserve()
-                try await self.observe(current, before: nil, spots: [])
-            } catch { if !Task.isCancelled { self.fail(current, problemCode(error), status: "stale") } }
+                try await                 self.observe(current, before: nil, spots: [])
+            } catch {
+                if !Task.isCancelled {
+                    let code = problemCode(error)
+                    if code == "menuItem", self.retryFailedNative(current) { return }
+                    self.fail(current, code, status: "stale")
+                }
+            }
         }
+    }
+
+    // A menu command that never reached the app (unknown or ambiguous path)
+    // keeps the task and binding alive with a fresh key for another route.
+    private func retryFailedNative(_ current: Job) -> Bool {
+        guard job === current, !current.posted, current.menu != nil, let step = current.step,
+              var run = pageRun, run.index == step.index, let key = run.retry(at: now()) else { return false }
+        pageRun = run
+        current.awaitingFeedback = true
+        current.summary = "原生命令不可用 · 请换一种方式"
+        record(current, .unavailable)
+        Trace.log("operation.retry", ["id": current.id, "step": step.index])
+        send(["type": "finish", "id": current.id, "status": "unavailable", "nextKey": key])
+        timeout(current, after: 4)
+        return true
     }
 
     // MARK: One immutable screenshot, one or two ordered predictions

@@ -189,6 +189,11 @@ struct PageRun {
         expected = key
         return key
     }
+    // A command that never reached the app keeps the same step index and bound
+    // window; only the expected key rotates so the planner may choose again.
+    mutating func retry(at time: TimeInterval) -> String? {
+        pause(at: time)
+    }
     mutating func consume(_ step: PageStep, call: String, response: String?, time: TimeInterval, batchRoot: String? = nil) -> Bool {
         if let root = batchRoot {
             guard isDesktop, let start = calls.lastIndex(where: { $0.0 == root }), calls.count - start <= 3,

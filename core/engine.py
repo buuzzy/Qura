@@ -336,9 +336,10 @@ class Engine:
             active = self.page_task
             # A delayed request for a consumed snapshot must not tear down a
             # newer decision or cancel an action already in flight.
-            if isinstance(supplied, str) and (supplied in self.retired_keys or
-                    (active and supplied != active.key and supplied in active.keys)):
-                return self.reply(call, 'stale', False)
+            if active and supplied != active.key and supplied in active.keys:
+                return self.reply(call, 'stale', False, dict(reason='superseded'))
+            if isinstance(supplied, str) and supplied in self.retired_keys:
+                return self.reply(call, 'ended', False, dict(reason='task_ended'))
         if not enabled or self.pending or not isinstance(args, dict):
             why = 'disabled' if not enabled else ('busy' if self.pending else 'not_object')
             return self.reject(call, 'step', why=why, keep=bool(self.page_task))
@@ -362,7 +363,8 @@ class Engine:
                 task.chat_request = self.codec.user['content']
         # A Gemini model turn boundary alone is not a speech interruption.
         elif not task:
-            return self.reject(call, 'step', why='no_task')
+            # The chain already ended; tell the planner instead of a bare rejection.
+            return self.reply(call, 'ended', False, dict(reason='task_ended'))
         elif not isinstance(key, str) or key != task.key or (not queued and task.parent and task.parent == self.codec.response_id):
             return self.reject(call, 'step', why='key', keep=True)
         elif action == 'finish' and set(args) == {'action', 'key'}:
@@ -814,12 +816,17 @@ class Engine:
         job, self.pending = self.pending, None
         task, self.page_task = self.page_task, None
         out, details = [], {}
-        if status in ('posted', 'rechecked', 'not_executed') and (job.models or task) and job.call:
+        # A menu/key command that never reached the app keeps the approved task
+        # open so the planner can choose another route with the rotated key.
+        retry = status == 'unavailable' and task is not None and job.action in ('menu', 'press_keys')
+        if retry:
+            observation = 'failed'
+        if (status in ('posted', 'rechecked', 'not_executed') or retry) and (job.models or task) and job.call:
             details['observation'] = observation
         if task:
             self.last_voice_turn = self.codec.turn
             expected = (('refreshed',) if status == 'not_executed' else
-                        ('changed', 'window_changed', 'focused', 'background', 'entered', 'navigated', 'uncertain'))
+                        ('changed', 'window_changed', 'focused', 'background', 'entered', 'navigated', 'uncertain', 'failed'))
             mismatch = status == 'posted' and task.expected_name and not any(
                 row.get('name') == task.expected_name for _, row in job.controls)
             uncertain = observation == 'uncertain' or bool(mismatch)
@@ -838,6 +845,10 @@ class Engine:
                 if status == 'not_executed':
                     # Rotate the snapshot without recording a fictitious click or write.
                     task.refresh_streak += 1
+                    details['replan'] = True
+                elif retry:
+                    # The attempt never executed; nothing enters the action history.
+                    task.refresh_streak = 0
                     details['replan'] = True
                 elif job.action != 'resume':
                     task.refresh_streak = task.refresh_streak + 1 if uncertain else 0

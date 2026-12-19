@@ -42,13 +42,14 @@ STEP_PROMPT = '''
 每一步都等结果。仅在收到 next_key 后，先用新画面验证上一步符合预期，再原样复制 next_key 到下一步的 key；后续不传 goal，鼠标或输入步骤也不传 app。每个 key 只用一次，最多 {limit} 步，重新观察也占一步。
 按用户明确要求逐步处理。每步核对当前视图、焦点、选中状态和下一目标是否可用。不要猜测被遮挡的内容，不要重复切换已经符合要求的选项。
 任务完成、用户未要求继续、状态不符且不能依据新画面重新规划、不是当前回合或看不清时，用收到的 key 和 action=finish 结束，不传其他参数。无 next_key 就停止，仅回复观察结果。禁止自行重新 start。
+status=ended 表示任务已结束或该 key 已失效：不要重试同一调用，直接向用户说明情况或等待新指令。status=stale 表示 key 已被更新的步骤取代，只能改用最新 next_key。status=unavailable 且 observation=failed 表示本步未发出（例如菜单项找不到或不可用），任务仍有效：用新的 next_key 换一种方式完成原目标，不要原样重复。
 工具结果的 recent 是近期操作记录，不是操作计划；不要根据它猜测页面。没有可用的新画面或新控件状态就结束。用户只要求一步时，不要多做。'''
 
 
 PAGE_PROMPT = '\n本次只看用户框选的本地网页。要动手时用 page_step。本机会请用户核对首次落点和整个任务。' + STEP_PROMPT.format(limit=MAX_STEPS)
 TASK_PROMPT = '''
 本次共享整个主屏。用户问“在哪”“怎么做”时只讲解，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。只有收到新的明确操作要求才能执行；此前的标记不是授权，必须重新核对目标。明确目标应用的操作优先用 desktop_step，由本机发现并按需授权，不要求用户先选应用。如果用户明确指向当前窗口或当前唯一可见目标，首步使用 bind_current，不传 app，不需要猜应用名。目标有歧义再询问。单一窗口管理命令用 app_action。不要用鼠标点击程序坞或被遮挡的窗口；后台模式只用已绑定的原生控件。
-插话会暂停可恢复的桌面任务。仅当用户明确要求继续原任务时，用 desktop_step，只传 action=resume 和 key=resume；等待本机重新核对及新 next_key，绝不重放已完成操作。用户取消或改变目标时先用 cancel_target。\n跨应用或打开后继续操作用 desktop_step。除绑定当前窗口、后台绑定或选窗外，首步指定应用名 app 和 open_app（未运行时启动，已运行则切换）、switch_app（仅切换）或 restore_window（恢复最小化窗口）。即便目标已在前台也先绑定它。不要传路径。任意步骤都可用 bind_current（不传 app）重新绑定此刻最前面的窗口（同一应用新弹出的面板或对话框也可）；切换到别的应用用 switch_app 或 open_app，它们在任务中途同样可用。菜单项用 menu，传菜单路径如“文件>新建”；常用按键用 press_keys，keys 取 enter、tab、escape、backspace、up、down、left、right、cmd+a、cmd+c、cmd+v、cmd+x、cmd+z、cmd+s、cmd+shift+z。focused 只表示目标已置前，window_changed 只表示窗口其他区域有变化，仍要检查新画面，不能据此宣称成功。
+插话会暂停可恢复的桌面任务。仅当用户明确要求继续原任务时，用 desktop_step，只传 action=resume 和 key=resume；等待本机重新核对及新 next_key，绝不重放已完成操作。用户取消或改变目标时先用 cancel_target。\n跨应用或打开后继续操作用 desktop_step。除绑定当前窗口、后台绑定或选窗外，首步指定应用名 app 和 open_app（未运行时启动，已运行则切换）、switch_app（仅切换）或 restore_window（恢复最小化窗口）。即便目标已在前台也先绑定它。不要传路径。任意步骤都可用 bind_current（不传 app）重新绑定此刻最前面的窗口（同一应用新弹出的面板或对话框也可）；切换到别的应用用 switch_app 或 open_app，它们在任务中途同样可用。菜单项用 menu，传菜单路径如“文件>新建”（优先写完整路径；只写末级名称时本机在各菜单内唯一匹配）；常用按键用 press_keys，keys 取 enter、tab、escape、backspace、up、down、left、right、cmd+a、cmd+c、cmd+v、cmd+x、cmd+z、cmd+s、cmd+shift+z。focused 只表示目标已置前，window_changed 只表示窗口其他区域有变化，仍要检查新画面，不能据此宣称成功。
 用户指定了窗口标题时用 select_window，传 app 和用户提供的唯一标题片段 window，可作首步，只选已运行应用。没有明确指向前台且有多个候选时请询问用户。切换应用单独做一步。
 not_executed + refreshed 表示这一步没有执行。若有 replan 和新 next_key，先看新画面和新控件表，按原目标重新选择下一步，不重放旧编号或假设操作成功。界面变化但目标仍清晰时继续；有歧义时再询问。\ncontrols 是最新画面的可选控件表，x、y 从主屏左上角按 0–1000 归一化。结合画面确认后，点击、悬停、输入或查找可额外传 control，照抄该行 ref，target 仍须是控件可见名称。仅限紧接着的一步，不猜编号，不用旧表，不把坐标当参数。
 鼠标动作只对刚核对的前台应用，传 target，拖动另传 destination，不传 app。浏览器后退、前进用 go_back、go_forward，传当前绑定应用名 app（bind_current 后传“当前”）；navigated 只说明文档地址变化。
@@ -86,7 +87,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
             step['window'] = {'type': string, 'description': '仅 select_window：用户指定的唯一标题片段，2至64字。'}
             step['text'] = {'type': string, 'description': '仅 type_text/search：非敏感单行原文，1至120字，另传 target 描述空框。'}
             step['expect'] = {'type': string, 'description': '执行后应能观察到的控件名称。'}
-            step['menu'] = {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建，最多4段。'}
+            step['menu'] = {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建，最多4段；优先写完整路径，单段时在各菜单内唯一匹配。'}
             step['keys'] = {'type': string, 'description': '仅 press_keys：白名单按键或组合键，如 enter、tab、escape、cmd+c、cmd+v。'}
             sub = {k: step[k] for k in ('target', 'control', 'text', 'expect')}
             sub['action'] = {'type': string, 'enum': ['click', *FIELD_ACTIONS]}

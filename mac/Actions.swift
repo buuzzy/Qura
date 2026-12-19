@@ -14,35 +14,64 @@ import CoreGraphics
         self.path = path; self.focus = focus
     }
     private static func title(_ item: AXUIElement) -> String? {
-        (Access.read(item, "AXTitle") as? String)?
-            .precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let raw = Access.read(item, "AXTitle") as? String else { return nil }
+        return normalize(raw)
+    }
+    private static func normalize(_ raw: String) -> String {
+        var value = raw.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["…", "..."] where value.hasSuffix(suffix) {
+            value.removeLast(suffix.count)
+            break
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// Walk a title path starting at a menu container. Returns nil when a
+    /// segment is missing or matches more than one sibling.
+    private static func walk(_ parts: [String], from start: AXUIElement, topLimit: Int, deadline: TimeInterval) -> AXUIElement? {
+        var node = start
+        for (offset, wanted) in parts.enumerated() {
+            guard now() < deadline else { return nil }
+            let children = Access.children(node, limit: offset == 0 ? topLimit : 160)
+            var found: AXUIElement?
+            for item in children {
+                guard now() < deadline else { return nil }
+                AXUIElementSetMessagingTimeout(item, 0.06)
+                guard title(item) == wanted else { continue }
+                guard found == nil else { return nil }
+                found = item
+            }
+            guard let hit = found else { return nil }
+            if offset == parts.count - 1 {
+                guard Access.read(hit, "AXRole") as? String == "AXMenuItem" else { return nil }
+                return hit
+            }
+            guard let menu = Access.children(hit, limit: 2).first else { return nil }
+            node = menu
+        }
+        return nil
     }
     private func target() throws -> AXUIElement {
         guard let bar = Access.element(focus.root, "AXMenuBar") else { throw Problem("menuItem") }
-        let deadline = now() + 0.9
-        var node = bar
-        for (depth, part) in path.enumerated() {
-            guard now() < deadline else { throw Problem("menuItem") }
-            let wanted = part.precomposedStringWithCompatibilityMapping
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let children = Access.children(node, limit: depth == 0 ? 28 : 160)
-            var found: AXUIElement?
-            for item in children {
-                guard now() < deadline else { throw Problem("menuItem") }
-                AXUIElementSetMessagingTimeout(item, 0.06)
-                guard Self.title(item) == wanted else { continue }
-                guard found == nil else { throw Problem("menuItem") }
-                found = item
+        let deadline = now() + 1.4
+        let wanted = path.map(Self.normalize)
+        if let exact = Self.walk(wanted, from: bar, topLimit: 28, deadline: deadline) { return exact }
+        // A short path such as "新建" or a wrong/translated top-level title is
+        // resolved inside each top-level menu only when the match is unique.
+        var hits: [AXUIElement] = []
+        for top in Access.children(bar, limit: 28) {
+            guard now() < deadline else { break }
+            guard let menu = Access.children(top, limit: 2).first else { continue }
+            var candidates = [wanted]
+            if wanted.count > 1 { candidates.append(Array(wanted.dropFirst())) }
+            for parts in candidates {
+                guard let hit = Self.walk(parts, from: menu, topLimit: 160, deadline: deadline),
+                      !hits.contains(where: { CFEqual($0, hit) }) else { continue }
+                hits.append(hit)
             }
-            guard let hit = found else { throw Problem("menuItem") }
-            if depth == path.count - 1 {
-                guard Access.read(hit, "AXRole") as? String == "AXMenuItem" else { throw Problem("menuItem") }
-                return hit
-            }
-            guard let menu = Access.children(hit, limit: 2).first else { throw Problem("menuItem") }
-            node = menu
         }
-        throw Problem("menuItem")
+        guard hits.count == 1 else { throw Problem("menuItem") }
+        return hits[0]
     }
     func perform(deadline: TimeInterval, willPress: () throws -> Void) async throws {
         try focus.validate()

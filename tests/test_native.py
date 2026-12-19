@@ -587,6 +587,41 @@ class DesktopTests(unittest.TestCase):
             self.assertFalse(any(p['type'] == 'native' for p in out), bad)
             self.assertIsNotNone(self.e.page_task, bad)
 
+    def test_failed_menu_keeps_task_with_fresh_key(self):
+        self.feedback(self.step()[0])
+        menu, = self.step('m', action='menu', key='0123abcd', menu='新建')
+        out = self.feedback(menu, '1234abcd', status='unavailable', observation='failed')
+        self.assertIn(dict(type='page_ready', id=menu['id']), out)
+        self.assertIsNotNone(self.e.page_task)
+        self.assertEqual(self.e.page_task.key, '1234abcd')
+        self.assertEqual(len(self.e.page_task.history), 1)
+        response = out[-1]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertEqual((response['status'], response['observation'], response['replan'], response['next_key']),
+                         ('unavailable', 'failed', True, '1234abcd'))
+        superseded = self.step('old', action='press_keys', key='0123abcd', keys='cmd+c')
+        self.assertEqual(superseded[-1]['payload']['toolResponse']['functionResponses'][0]['response'],
+                         dict(reason='superseded', status='stale'))
+        keys = [event for event in self.step('k', action='press_keys', key='1234abcd', keys='cmd+c')
+                if event['type'] == 'native']
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0]['action'], 'press_keys')
+        self.assertEqual(self.e.page_task.key, None)
+
+    def test_retired_key_reports_ended(self):
+        self.feedback(self.step()[0])
+        menu, = self.step('m', action='menu', key='0123abcd', menu='文件>新建')
+        out = self.feedback(menu, '1234abcd')
+        self.assertIn('next_key', str(out))
+        end = self.step('f', action='finish', key='1234abcd')
+        self.assertEqual(end[0]['type'], 'page_end')
+        late = self.step('late', action='click', target='详情', key='1234abcd')
+        self.assertEqual(late[-1]['payload']['toolResponse']['functionResponses'][0]['response'],
+                         dict(reason='task_ended', status='ended'))
+        fresh = self.step('fresh', action='click', target='详情', key='9999aaaa')
+        self.assertEqual(fresh[-1]['payload']['toolResponse']['functionResponses'][0]['response'],
+                         dict(reason='task_ended', status='ended'))
+        self.assertIsNone(self.e.page_task)
+
     def test_rebind_and_switch_any_step(self):
         first, = self.step(action='bind_current', key='start', goal='写文档')
         self.assertEqual((first['type'], first['action'], first['app']), ('native', 'bind_current', '当前'))
