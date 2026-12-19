@@ -249,7 +249,7 @@ struct PointerPlan {
             // a user's click just because it was close to our last dispatch.
             MainActor.assumeIsolated {
                 guard let self, self.watchID == id, !PointerOrigin.isOwn(event.cgEvent) else { return }
-                self.cancelTask("你已接管，后续操作已停止。", .takenOver)
+                self.cancelTask("检测到你的鼠标操作，已停止后续步骤。", .stopped)
             }
         }
         guard mouseWatch != nil else {
@@ -268,22 +268,30 @@ struct PointerPlan {
         let elapsed = now() - start
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
         if idle.isFinite && idle >= 0 && idle < elapsed {
-            cancelTask("检测到键盘操作，已停止后续步骤。", .takenOver)
+            cancelTask("检测到键盘操作，已停止后续步骤。", .stopped)
             throw CancellationError()
         }
+    }
+    /// A new window of the bound app (new document, dialog, sheet) replaces the
+    /// surface; it may need a few frames to appear in both AX and CGWindowList.
+    private func adoptFreshSurface(_ binding: DesktopFocus) -> DesktopFocus? {
+        guard !binding.background else { return nil }
+        for attempt in 0..<8 {
+            if let map = try? DisplayMap.primary(),
+               let fresh = try? DesktopFocus(entry: binding.entry, display: map),
+               (try? fresh.validate()) != nil { return fresh }
+            if attempt < 7 { Thread.sleep(forTimeInterval: 0.09) }
+        }
+        return nil
     }
     @discardableResult private func checkWaitingWindow() -> Bool {
         guard watchingDesktop else { return true }
         do { try checkUserInput() } catch { return false }
-        guard job?.activating != true, let binding else { return true }
         do {
+            guard job?.activating != true, let binding else { return true }
             let latest = try binding.latestSurface()
             if latest != binding.surface {
-                // A new window of the same app (new document, dialog, sheet)
-                // becomes the working surface automatically.
-                if !binding.background, let map = try? DisplayMap.primary(),
-                   let fresh = try? DesktopFocus(entry: binding.entry, display: map),
-                   (try? fresh.validate()) != nil {
+                if let fresh = adoptFreshSurface(binding) {
                     self.binding = fresh
                     controlsForNextStep = nil
                     needsGeometryRefresh = true
@@ -296,7 +304,7 @@ struct PointerPlan {
                 needsGeometryRefresh = true
             }
         } catch {
-            cancelTask("原窗口已变化，已停止后续步骤。", .focusLost)
+            cancelTask("原窗口已变化，已停止后续步骤，可重新下达指令。", .stopped)
             return false
         }
         return true
@@ -398,16 +406,12 @@ struct PointerPlan {
             if let current = job, current.posted || current.activating { record(current, .partial) }
             recordStop(.interrupted); reset(); dismiss(); return nil
         }
-        if pauseKey == nil { recordStop(.paused) }
         retireJob(); pageRun = run; pauseKey = key; controlsForNextStep = nil
-        // Repeated voice events rotate the checkpoint without extending the pause.
+        // Speech during a task freezes it quietly. The next instruction from the
+        // model starts a fresh task; "继续" can still resume this checkpoint
+        // within its window. No blocking banner and no timeout cancellation.
         let until = pauseDeadline ?? min(now() + 30, run.deadline)
         pauseDeadline = until
-        show("已暂停 · 共享中", "说“继续”重新核对，或取消任务。\n" + run.goal, nil)
-        schedule(until - now()) { [weak self] in
-            guard let self, self.pauseKey == key else { return }
-            self.cancelTask("暂停超时，已停止任务", .timeout)
-        }
         return ["index": run.index, "key": key, "first": run.calls.first?.0 ?? ""]
     }
     func interruptedByCore(paused: Bool) {
@@ -679,7 +683,13 @@ struct PointerPlan {
             } catch { reset(); finish(id, "rejected"); notice(Problem(problemCode(error)).label) }
             return
         }
-        guard pauseKey == nil else { finish(id, "rejected"); return }
+        if pauseKey != nil {
+            // Only a fresh task start supersedes the frozen checkpoint here;
+            // its resume path was handled above.
+            let body = packet["step"] as? Packet
+            guard body.flatMap(PageStep.init)?.index == 1 else { finish(id, "rejected"); return }
+            pageRun = nil; pauseKey = nil; pauseDeadline = nil; controlsForNextStep = nil
+        }
         dismissGuide()
         guard checkWaitingWindow() else { return }
         if packet["step"] != nil {

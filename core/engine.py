@@ -316,6 +316,21 @@ class Engine:
     def step(self, call, args, *, queued=False):
         desktop = call[1] == 'desktop_step'
         enabled = self.codec.desktop if desktop else self.codec.page
+        task = self.page_task
+        if desktop and enabled and task and task.paused and not self.pending and isinstance(args, dict):
+            # An interrupted task is frozen, not a blocking mode: only the
+            # explicit resume checkpoint continues it. A fresh start was already
+            # converted in tool() by abandoning the old task.
+            if args == {'action': 'resume', 'key': 'resume'} and task.key:
+                # The model never supplies the local checkpoint key or a replacement action.
+                step = dict(index=len(task.calls) + 1, goal=task.goal, key=task.key)
+                task.key, task.parent, task.paused = None, self.codec.response_id, False
+                task.calls.append(call[0])
+                self.count += 1
+                self.pending = Job(str(self.count), task.bound_app, (), 'resume', call)
+                return [event('native', id=self.pending.uid, app=task.bound_app, action='resume',
+                              step=step, callID=call[0], responseID=self.codec.response_id)]
+            return self.reply(call, 'paused', False)
         if desktop and enabled and isinstance(args, dict):
             supplied = args.get('key')
             active = self.page_task
@@ -329,17 +344,6 @@ class Engine:
             return self.reject(call, 'step', why=why, keep=bool(self.page_task))
         action, key = args.get('action'), args.get('key')
         task = self.page_task
-        if task and task.paused:
-            if not desktop or args != {'action': 'resume', 'key': 'resume'} or not task.key:
-                return self.reply(call, 'paused', False)
-            # The model never supplies the local checkpoint key or a replacement action.
-            step = dict(index=len(task.calls) + 1, goal=task.goal, key=task.key)
-            task.key, task.parent, task.paused = None, self.codec.response_id, False
-            task.calls.append(call[0])
-            self.count += 1
-            self.pending = Job(str(self.count), task.bound_app, (), 'resume', call)
-            return [event('native', id=self.pending.uid, app=task.bound_app, action='resume',
-                          step=step, callID=call[0], responseID=self.codec.response_id)]
         if action == 'resume':
             return self.reply(call, 'not_paused', False)
         first = key == 'start'
@@ -562,6 +566,12 @@ class Engine:
             return [resource]
         self.end_work()
         if name in ('page_step', 'desktop_step'):
+            task = self.page_task
+            if (name == 'desktop_step' and self.codec.desktop and task and task.paused
+                    and not self.pending and isinstance(args, dict) and args.get('key') == 'start'):
+                # A new instruction after an interruption replaces the old task
+                # instead of getting stuck behind resume.
+                return self.abandon(notify=False) + self.step(call, args)
             return self.step(call, args)
         if self.page_task:
             return self.reject(call, 'step')
@@ -619,6 +629,10 @@ class Engine:
         messages = self.codec.consume(data)
         tools = [m for m in messages if m['type'] == 'tool']
         if isinstance(self.codec, ChatCodec) and self.page_task and not self.pending and self.codec.decision_done:
+            out += self.abandon(notify=False)
+        if self.page_task and not self.pending and not tools and self.codec.decision_done:
+            # The model finished its answer without another step: the task is
+            # over, so the next user utterance is a fresh instruction.
             out += self.abandon(notify=False)
         if self.work and not self.pending and not tools and self.codec.decision_done:
             self.end_work()

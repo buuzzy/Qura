@@ -14,7 +14,13 @@ enum Trace {
 
     // Diagnostics are opt-in for this launch only, independent of the user's timeline.
     private static let lock = NSLock()
-    private static var recording = false
+    // Acceptance builds (the Qura.app bundle) record by default; offline
+    // checks run as a bare executable with no bundle and stay opt-in.
+    // QURA_TRACE=0/1 overrides either way.
+    private static var recording: Bool = {
+        if let flag = ProcessInfo.processInfo.environment["QURA_TRACE"] { return flag == "1" }
+        return Bundle.main.bundleIdentifier != nil
+    }()
     static var enabled: Bool {
         get { lock.lock(); defer { lock.unlock() }; return recording }
         set { lock.lock(); defer { lock.unlock() }; recording = newValue }

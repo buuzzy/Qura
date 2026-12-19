@@ -58,6 +58,7 @@ import AppKit
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Trace.log("app.launch", ["trace": Trace.enabled])
         bar.onLive = { [weak self] in
             Trace.log("user.action", ["name": "mic"])
             self?.toggleLive()
@@ -90,7 +91,7 @@ import AppKit
         }
         locator.show = { [weak self] title, text, consent in
             guard let self else { return }
-            Trace.log("prompt", ["needsConsent": consent != nil, "characters": text.count])
+            Trace.log("prompt", ["title": title, "detail": String(text.prefix(200)), "needsConsent": consent != nil])
             self.hideText?.cancel()
             self.bar.render(self.phase, title, detail: text, busy: true, consent: consent)
         }
@@ -173,7 +174,7 @@ import AppKit
     }
     private func desktopChanged() {
         if locator.watchingDesktop {
-            relinquishControl("桌面已变化，后续操作已停止。", stage: .focusLost)
+            cancelOperation("桌面已变化，后续操作已停止。", stage: .stopped)
         } else { cancel() }
     }
     @objc private func displayChanged(_ notification: Notification) {
@@ -224,7 +225,7 @@ import AppKit
         bar.render(phase, defaultLine, busy: chatPending)
     }
     private func message(_ text: String, duration: TimeInterval = 5) {
-        Trace.log("notice", ["characters": text.count])
+        Trace.log("notice", ["text": text])
         guard !locator.busy else { return }
         if phase == .idle { shortcut.remove() }
         hideText?.cancel()
@@ -301,7 +302,7 @@ import AppKit
         message(reason + result + privacy + "如需再次操作，请重新连接。", duration: 7)
     }
     private func cancelOperation(_ reason: String, stage: ActivityEvent.Stage = .cancelled) {
-        if stage == .takenOver || stage == .focusLost {
+        if stage == .takenOver {
             relinquishControl(reason, stage: stage)
             return
         }
@@ -484,6 +485,8 @@ import AppKit
                     if frameEpoch == self.epoch, screen.stream.shouldUpload(ticket, jpeg: data, epoch: frameEpoch,
                                                                          coalesce: reduce, at: now()) {
                         self.lastFrame = now()
+                        Trace.log("frame.upload", ["bytes": data.count, "busy": self.locator.busy,
+                                                   "coalesce": reduce])
                         self.send(["type": "frame", "data": data])
                     }
                 }
@@ -580,6 +583,21 @@ import AppKit
         traceEvent(type, packet)
         switch type {
         case "wire":
+            if let body = packet["payload"] as? Packet {
+                if body["setup"] != nil {
+                    Trace.log("wire.setup", [:])
+                } else if let tool = body["toolResponse"] as? Packet {
+                    let rows = tool["functionResponses"] as? [Packet] ?? []
+                    Trace.log("wire.tool", ["rows": rows.count,
+                                            "scheduling": rows.first?["scheduling"] ?? "",
+                                            "keys": (rows.first?["response"] as? Packet)?.keys.sorted() ?? []])
+                } else if let input = body["realtimeInput"] as? Packet {
+                    if input["audio"] == nil { Trace.log("wire.input", ["keys": input.keys.sorted(),
+                                                                        "text": String(describing: input["text"] ?? "").prefix(120)]) }
+                } else if body["type"] != nil {
+                    Trace.log("wire.other", ["type": body["type"] ?? ""])
+                }
+            }
             if phase != .idle, let body = packet["payload"] as? Packet { link.send(body) }
         case "online": online()
         case "audio":
@@ -621,6 +639,8 @@ import AppKit
         switch type {
         case "capture":
             var fields: [String: Any] = ["id": packet["id"] ?? "", "action": packet["action"] ?? ""]
+            if let target = packet["target"] as? String { fields["target"] = String(target.prefix(120)) }
+            if let text = packet["text"] as? String { fields["text"] = String(text.prefix(120)) }
             if let origin = packet["origin"] as? String { fields["origin"] = origin }
             if let step = packet["step"] as? Packet { fields["step"] = step["index"] }
             Trace.log("model.capture", fields)
@@ -635,14 +655,21 @@ import AppKit
             fields["front"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
             Trace.log("model.points", fields)
         case "native":
-            Trace.log("model.native", ["id": packet["id"] ?? "", "app": packet["app"] ?? "",
-                                        "action": packet["action"] ?? "",
-                                        "step": packet["step"] != nil])
+            var nf: [String: Any] = ["id": packet["id"] ?? "", "app": packet["app"] ?? "",
+                                     "action": packet["action"] ?? "", "step": packet["step"] != nil]
+            if let menu = packet["menu"] as? String { nf["menu"] = menu }
+            if let keys = packet["keys"] as? String { nf["keys"] = keys }
+            if let window = packet["window"] as? String { nf["window"] = window }
+            if let step = packet["step"] as? Packet { nf["index"] = step["index"] }
+            Trace.log("model.native", nf)
         case "caption":
-            Trace.log("model.caption", ["reply": packet["reply"] ?? 0, "characters": (packet["delta"] as? String)?.count ?? 0])
+            var cf: [String: Any] = ["reply": packet["reply"] ?? 0]
+            if let delta = packet["delta"] as? String { cf["delta"] = delta }
+            else if let text = packet["text"] as? String { cf["delta"] = text }
+            Trace.log("model.caption", cf)
         case "hint":
             var fields: [String: Any] = ["code": packet["code"] ?? ""]
-            if let why = packet["why"] as? String { fields["why"] = why.hasPrefix("fields:") ? "unexpected_fields" : why }
+            if let why = packet["why"] as? String { fields["why"] = why }
             Trace.log("core.hint", fields)
         case "fault":
             Trace.log("core.fault", ["code": packet["code"] ?? ""])

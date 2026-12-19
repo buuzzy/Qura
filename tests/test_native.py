@@ -1082,6 +1082,31 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(self.e.page_task)
         self.assertNotIn('native', str(self.step('c', action='resume', key='resume')))
 
+    def test_new_instruction_replaces_paused_task(self):
+        self.feedback(self.step()[0])
+        self.pause()
+        self.assertTrue(self.e.page_task.paused)
+        out = self.step('old', action='click', key='0123abcd', target='数字七')
+        reply = [m for m in out if m['type'] == 'wire'][0]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertEqual(reply['status'], 'paused')
+        self.assertTrue(self.e.page_task.paused)
+        out = self.step('newt', action='open_app', app='文本编辑', key='start', goal='打开文本编辑写入文字')
+        kinds = [m['type'] for m in out]
+        self.assertIn('page_end', kinds)
+        native, = [m for m in out if m['type'] == 'native']
+        self.assertEqual((native['action'], native['app'], native['step']['index']),
+                         ('open_app', '文本编辑', 1))
+        self.assertFalse(self.e.page_task.paused)
+        self.assertEqual(self.e.page_task.goal, '打开文本编辑写入文字')
+
+    def test_spoken_final_turn_ends_task(self):
+        self.feedback(self.step()[0])
+        self.assertIsNotNone(self.e.page_task)
+        out = self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '处理好了'}]},
+                                                'turnComplete': True}})
+        self.assertIsNone(self.e.page_task)
+        self.assertIn('page_end', [m['type'] for m in out])
+
     def test_cancelled_task_token_cannot_kill_new_job(self):
         self.feedback(self.step()[0])
         self.step('cancel', name='cancel_target', action='cancel')

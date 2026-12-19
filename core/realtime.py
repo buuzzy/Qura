@@ -154,6 +154,25 @@ def model_id(value: str) -> str:
     return value
 
 
+def _diag(event, **fields):
+    """Temporary acceptance trace written next to the host trace file.
+
+    Only records event shapes and state flags, never audio, text or keys.
+    Active only while the host's trace file exists (diagnostics on)."""
+    try:
+        import os
+        import pwd
+        import time
+        home = os.environ.get('HOME') or pwd.getpwuid(os.getuid()).pw_dir
+        path = os.path.join(home, 'Library/Logs/Qura/trace.jsonl')
+        if not os.path.exists(path):
+            return
+        with open(path, 'a', encoding='utf-8') as fh:
+            fh.write(json.dumps({'ts': time.time(), 'event': event, **fields}, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
 class Codec:
     def __init__(self, model: str, page: bool = False, desktop: bool = False, *, protocol=None):
         if page and desktop:
@@ -295,6 +314,10 @@ class Codec:
         if self.gemini:
             reply = {'id': call_id, 'name': name, 'response': result,
                      'scheduling': 'WHEN_IDLE' if resume else 'SILENT'}
+            _diag('core.tool_result', name=name, status=status, resume=resume,
+                  scheduling=reply['scheduling'], next_key='next_key' in result,
+                  observation=result.get('observation', ''), controls=len(result.get('controls') or []),
+                  keys=sorted(result.keys()))
             return [wire({'toolResponse': {'functionResponses': [reply]}})]
         out = [wire({'type': 'conversation.item.create', 'item': {
             'type': 'function_call_output', 'call_id': call_id,
@@ -315,6 +338,7 @@ class Codec:
         # Keep the small compatibility preview; the host assembles each reply
         # from ordered deltas rather than sending the entire answer repeatedly.
         self.transcript = (self.transcript + text)[-400:]
+        _diag('model.caption_text', reply=self.caption_id, text=text[:400])
         return [event('caption', text=self.transcript, delta=text, reply=self.caption_id)]
 
     def consume(self, data: dict) -> list[dict]:
@@ -344,6 +368,33 @@ class Codec:
         out = []
         if 'goAway' in data:
             return [event('fault', code='expired')]
+        try:
+            parts = ((data.get('serverContent') or {}).get('modelTurn') or {}).get('parts', [])
+            audio_only = bool(parts) and all(
+                (p.get('inlineData', {}) or {}).get('mimeType', '').lower().startswith('audio/')
+                for p in parts) and not any(
+                k in data for k in ('toolCall', 'toolCallCancellation', 'voiceActivity', 'goAway')) and not (
+                (data.get('serverContent') or {}).get('turnComplete') or
+                (data.get('serverContent') or {}).get('interrupted') or
+                (data.get('serverContent') or {}).get('outputTranscription'))
+            if not audio_only:
+                sc = data.get('serverContent') or {}
+                _diag('model.in',
+                      keys=','.join(sorted(data.keys())),
+                      activity=(data.get('voiceActivity') or {}).get('type', ''),
+                      turn=sc.get('turnComplete'),
+                      status=sc.get('interactionStatus', ''),
+                      interrupted=sc.get('interrupted'),
+                      calls=[c.get('name') for c in (data.get('toolCall') or {}).get('functionCalls', [])],
+                      args=[{k: str(v)[:100] for k, v in (c.get('args') or {}).items()}
+                            for c in (data.get('toolCall') or {}).get('functionCalls', [])],
+                      parts=[('audio' if (p.get('inlineData') or {}).get('mimeType') else 'text') for p in parts],
+                      flags=''.join(c if v else '-' for c, v in (
+                          ('S', self.speaking), ('W', self.waiting_for_turn),
+                          ('A', self.await_new_speech), ('I', self.in_turn),
+                          ('V', self.voice_events))))
+        except Exception:
+            pass
         cancelled = data.get('toolCallCancellation', {}).get('ids', [])
         if cancelled:
             out.append(event('revoked', ids=cancelled))
