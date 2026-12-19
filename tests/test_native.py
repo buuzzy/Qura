@@ -85,6 +85,26 @@ class DesktopTests(unittest.TestCase):
             self.step(**args)
             self.assertIsNone(self.e.pending)
 
+    def test_followup_field_ignores_stray_app(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='type_text', key='0123abcd', app='计算器',
+                         target='文档正文区', text='春天的花园')
+        self.assertEqual(job['type'], 'capture')
+        self.assertEqual(job['action'], 'type_text')
+        self.assertEqual(job['text'], '春天的花园')
+        self.points(job)
+        out = self.feedback(job, '12345678', 'entered')
+        self.assertIn('next_key', str(out))
+        self.assertIsNotNone(self.e.page_task)
+
+    def test_followup_still_rejects_extra_goal(self):
+        self.feedback(self.step()[0])
+        out = self.step('b', action='click', key='0123abcd', goal='点按钮', target='按钮')
+        self.assertEqual(out[0]['type'], 'page_end')
+        self.assertEqual([m for m in out if m['type'] == 'hint'],
+                         [{'type': 'hint', 'code': 'step', 'why': 'fields:action,goal,key,target;want:action,key,target'}])
+        self.assertIsNone(self.e.page_task)
+
     def test_field_entry_and_search(self):
         for action in ('type_text', 'search'):
             self.setUp()

@@ -28,7 +28,7 @@ DESKTOP_PROMPT = '''
 仅对前台应用，明确关闭整个窗口用 close_window，关当前网页或标签用 close_tab，网页后退或前进用 go_back 或 go_forward。这四种可填写“当前”。不要把关闭标签替换为关闭窗口。'''
 STEP_PROMPT = f'''
 第一步 key 填 start，同时用 goal 简述用户要求（不超过40字）。
-每一步都等结果。仅在收到 next_key 后，先用新画面验证上一步符合预期，再原样复制 next_key 到下一步的 key；后续不传 goal。每个 key 只用一次，最多 {MAX_STEPS} 步。
+每一步都等结果。仅在收到 next_key 后，先用新画面验证上一步符合预期，再原样复制 next_key 到下一步的 key；后续不传 goal，鼠标或输入步骤也不传 app。每个 key 只用一次，最多 {MAX_STEPS} 步。
 按用户明确要求逐步处理。每步核对当前视图、焦点、选中状态和下一目标是否可用。不要猜测被遮挡的内容，不要重复切换已经符合要求的选项。
 任务完成、用户未要求继续、状态不符、不是当前回合或看不清时，用收到的 key 和 action=finish 结束，不传其他参数。无 next_key 就停止，仅回复观察结果。禁止自行重新 start。
 工具结果的 recent 是近期操作记录，不是操作计划；不要根据它猜测页面。没看到操作后的画面就结束。用户只要求一步时，不要多做。'''
@@ -40,7 +40,7 @@ TASK_PROMPT = '''
 跨应用或打开后继续操作用 desktop_step。第一步必须指定应用名 app 和 open_app（未运行时启动，已运行则切换）、switch_app（仅切换）或 restore_window（恢复最小化窗口）。即便目标已在前台也先绑定它。不要传路径。focused 只表示目标已置前，window_changed 只表示窗口其他区域有变化，仍要检查新画面，不能据此宣称成功。
 用户指定了窗口标题时用 select_window，传 app 和用户提供的唯一标题片段 window，可作首步，只选已运行应用。未指定且有多个窗口时请询问用户。切换应用单独做一步。
 鼠标动作只对刚核对的前台应用，传 target，拖动另传 destination，不传 app。浏览器后退、前进用 go_back、go_forward，传当前绑定应用名 app；navigated 只说明文档地址变化。
-输入或应用内搜索也用 desktop_step，先绑定应用，再对唯一可见空白框用 type_text 或 search。target 只描述控件，不含正文；text 只填用户明确提供的非敏感单行文字（最多120字），goal 不复述正文。不要先点输入框。entered 仅代表本机核对了写入内容，不代表已搜索。检查新画面，如需触发搜索且用户要求搜索，可另一步点击明确的搜索按钮。无结果或需回车时请用户接手。禁止输入命令、地址、凭据、代发或提交。'''
+输入或应用内搜索也用 desktop_step，先绑定应用，再对唯一可见空白框用 type_text 或 search。输入步骤只传 action、key、target、text，不传 app。target 只描述控件，不含正文；text 只填用户明确提供的非敏感单行文字（最多120字），goal 不复述正文。不要先点输入框。entered 仅代表本机核对了写入内容，不代表已搜索。检查新画面，如需触发搜索且用户要求搜索，可另一步点击明确的搜索按钮。无结果或需回车时请用户接手。禁止输入命令、地址、凭据、代发或提交。'''
 
 
 def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[dict]:

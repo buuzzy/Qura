@@ -185,6 +185,11 @@ class Engine:
         focus = desktop and action in FOCUS_ACTIONS
         native = focus or (desktop and action in NAV_ACTIONS)
         entry = desktop and action in FIELD_ACTIONS
+        # Follow-up mouse/field steps sometimes repeat the bound app name.
+        # The field is only meaningful on native steps (the bound app is fixed
+        # by step one), so drop a stray copy instead of failing the task.
+        if not native and 'app' in args:
+            args = {k: v for k, v in args.items() if k != 'app'}
         fields = {'action', 'key', 'app' if native else 'target'}
         if first:
             fields.add('goal')

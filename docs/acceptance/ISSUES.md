@@ -121,7 +121,7 @@
   - 可选：应用启动后若检测到 `AXSheet`/打开面板，提示“请先新建空白文稿后再说一次”。
 - **验收标准**：不会再出现面板状态下硬写入；用户能得到明确“请先新建空白文档”的指引，或应用能自动完成新建空白文稿。
 
-## Q-12 后续 `desktop_step` 参数被引擎拒绝（`code=step`）且无法事后定位原因
+## Q-12 【已修复·待重测】后续 `desktop_step` 参数被引擎拒绝（`code=step`）
 
 - **来源**：T04 第二次实测（`T04-attempt2.trace.jsonl`，10:21:04 与 10:21:22）
 - **优先级**：高（直接阻塞 type_text 写入任务）
@@ -135,6 +135,8 @@
   2. 容错：对后续步骤误带 `goal`（内容与任务 goal 相同）做忽略而非直接整任务失败；`key` 允许仅一次 N-1 容错或明确回传 `invalid_arguments` 让模型在同一任务内纠正一次，而不是 `abandon()`。
   3. Prompt：在 STEP_PROMPT 用更强约束/示例强调“后续步骤仅 `{action,key,target,text}`，不带 goal/app”。
 - **验收标准**：type_text 第 2 步能被正常接受并生成 `model.capture`；若模型真发错参数，日志能给出具体违规字段；不因可纠正的小错终止整个任务。
+
+- **根因确认（T04 第五次实测，`T04-attempt5.trace.jsonl`）**：新加的 `core.hint.why` 给出 `fields:action,app,key,target,text;want:action,key,target,text`——模型第 2 步 `type_text` 多带了 `app`（复述已绑定应用），被 `set(args) != fields` 拒为 `invalid_arguments` 并 `abandon()` 整个任务。**已修复**：非 native 动作忽略多余的 `app` 字段（绑定应用由首步固定，`app` 只对 native 步骤有意义），其余多余字段（如 `goal`）仍拒绝；prompt 补充“输入步骤不传 app”；回归测试 `test_followup_field_ignores_stray_app` / `test_followup_still_rejects_extra_goal`。
 
 ## Q-13 实时连接中途断开（“连接失败，请检查网络和模型配置”）
 
