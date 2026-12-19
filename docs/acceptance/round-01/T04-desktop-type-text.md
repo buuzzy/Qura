@@ -89,3 +89,10 @@
 - 进展：Q-12 修复生效——10:37:30 第 1 步成功 `page_ready`；10:37:35 第 2 步 `model.capture type_text`（`step={index:2,key:8524734e,target:空白文档区域}`）**成功进入 Holo 定位**；10:37:39 `model.points` 返回唯一有效落点（`executable=true`）。但随即 10:37:39.254 本机回报 `操作不可用`、`ui.finish status=stale`、提示“请使用有标签、可编辑且为空的普通文本框或搜索框”，`core.page_end completed=false`，未写入。
 - **根因（Q-16）**：`mac/FieldEntry.swift` `inspect()` 的两条 guard 与 TextEdit 文档正文区的真实 AX 属性不符（本机探针实测）：正文区是 `AXTextArea`，`AXTitle/AXDescription/AXHelp/AXPlaceholderValue` 全为空，且**根本没有 `AXEnabled` 属性**。于是 `Access.read(item,"AXEnabled") as? Bool == true` 恒失败；空标签 `ClickGuard.eligible("")` 也为 false → 抛 `Problem("field")`，被 `Locator` 映射为 `stale`。
 - 已修复：`AXEnabled` 仅在显式为 `false` 时拒绝（缺失视为可用）；无标签的 `AXTextArea` 以“文档正文”作为显示名（`AXTextField`/搜索框仍必须有标签，`AXSecureTextField`、`AXProtectedContent`、敏感词规则不变）。`MacChecks` 补 `document body` 用例；90 项离线测试全过。
+
+## 第七次实测（10:39:37–10:41:24，FieldEntry 已通过，卡在遮挡检查 blocked）
+
+- 日志：`T04-attempt7.trace.jsonl`（39 行）。
+- 进展：Q-16 修复生效：10:41:10 第 1 步 `page_ready`；10:41:11 `model.capture type_text` → Holo 定位（`target=文档编辑区`，4.2 秒）→ 10:41:15 `model.points executable=true`。随后本机在 `prepare()` 的 `ClickGuard.uncovered(area)` 抛出 `Problem("blocked")`，提示“前台窗口、遮挡或输入状态不符合操作条件”，`ui.finish status=stale`、`core.page_end completed=false`，未写入。FieldEntry 的控件校验不再报错。
+- 待确认（Q-17）：`uncovered` 要求落点区域上方最顶层窗口必须是当前前台应用（TextEdit）的 layer 0 窗口且完整包含该区域。本机当前窗口栈（10:42，TextEdit 置前）为：Qura 面板(layer 25，自身被排除) → 菜单栏(layer 24) → Dock 全屏背景(layer 20，代码已按 Dock 特例排除) → TextEdit [118,59 586×416] → WorkBuddy [0,29 1280×696] → 计算器 → MiniMax Code。落点是否落在 TextEdit 窗口之外/跨出边界/被其他窗口覆盖，当前日志没有坐标，无法判定。
+- 已加诊断（不改安全检查）：`model.points` 记录归一化落点的 quartz 坐标与前台 bundle；`Desktop.uncovered` 失败时写 `guard.blocked`（area、front、最顶层相交窗口 pid:layer:frame）。下次重测可直接定位是落点越界还是被遮挡。

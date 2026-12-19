@@ -459,11 +459,20 @@ import AppKit
             Trace.log("model.capture", fields)
         case "points":
             let rows = packet["rows"] as? [[String: Any]] ?? []
-            Trace.log("model.points", ["id": packet["id"] ?? "", "action": packet["action"] ?? "",
-                                        "executable": packet["executable"] ?? false,
-                                        "click": packet["click"] ?? false,
-                                        "rows": rows.count,
-                                        "codes": rows.compactMap { $0["code"] as? String }])
+            var fields: [String: Any] = ["id": packet["id"] ?? "", "action": packet["action"] ?? "",
+                                         "executable": packet["executable"] ?? false,
+                                         "click": packet["click"] ?? false,
+                                         "rows": rows.count,
+                                         "codes": rows.compactMap { $0["code"] as? String }]
+            if let layout = try? DisplayMap.primary() {
+                fields["quartz"] = rows.compactMap { row -> [Int]? in
+                    guard let spot = Spot(row: row) else { return nil }
+                    let point = spot.quartz(layout.visible)
+                    return [Int(point.x), Int(point.y)]
+                }
+            }
+            fields["front"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            Trace.log("model.points", fields)
         case "native":
             Trace.log("model.native", ["id": packet["id"] ?? "", "app": packet["app"] ?? "",
                                         "action": packet["action"] ?? "",

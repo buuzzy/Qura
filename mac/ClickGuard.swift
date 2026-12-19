@@ -54,9 +54,17 @@ struct Desktop {
         return surface
     }
     func uncovered(_ area: CGRect) throws -> Surface {
-        guard let front, !area.isEmpty,
-              let top = stack.first(where: { $0.frame.intersects(area) }),
-              top.pid == front, top.layer == 0, top.frame.contains(area) else { throw Problem("blocked") }
+        let top = stack.first(where: { $0.frame.intersects(area) })
+        guard let front, !area.isEmpty, let top,
+              top.pid == front, top.layer == 0, top.frame.contains(area) else {
+            Trace.log("guard.blocked", [
+                "area": NSStringFromRect(area),
+                "front": Int(front ?? 0),
+                "frontApp": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
+                "top": top.map { "\($0.pid):\($0.layer):\(NSStringFromRect($0.frame))" } ?? "none",
+            ])
+            throw Problem("blocked")
+        }
         return top
     }
 }

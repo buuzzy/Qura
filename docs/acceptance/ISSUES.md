@@ -176,6 +176,16 @@
 - **预期改法（已实施）**：`AXEnabled` 仅在显式为 `false` 时拒绝（缺失视为可用）；无标签的纯 `AXTextArea`（非搜索、非安全、非保护内容）以“文档正文”作为显示名并照常走 `permits`（角色、子角色、敏感词、可写、空值、均满足）；`AXTextField`/搜索框仍必须有标签，安全边界不变。`MacChecks` 增 `FieldEntry.permits(role:"AXTextArea", subrole:"", labels:"文档正文", search:false)` 用例。
 - **验收标准**：对 TextEdit 空白文档执行 type_text 能通过 `inspect()`，写后读回 `observation=entered`，文档中出现且仅出现指定文字；密码框、带敏感词的控件仍被拒绝。
 
+## Q-17 【诊断中】type_text 落点被 `Desktop.uncovered` 判为 blocked（遮挡或落点越界）
+
+- **来源**：T04 第七次实测（`T04-attempt7.trace.jsonl`，10:41:15）
+- **优先级**：高（阻塞 type_text 写入）
+- **现象与日志**：FieldEntry 校验已通过（不再报 field）；`prepare()` 中 `ClickGuard.uncovered(area)` 抛 `blocked` → 提示“前台窗口、遮挡或输入状态不符合操作条件” → `ui.finish status=stale`、`page_end completed=false`。
+- **背景原因（待确认）**：`Desktop.uncovered`（`mac/ClickGuard.swift`）取窗口栈中第一个与落点外扩 2pt 的 `area` 相交的窗口，要求 `pid == 前台应用`、`layer == 0` 且完整包含 `area`。本机 10:42 窗口栈（TextEdit 置前时）：Qura 面板(layer 25, 自身排除) → Menubar(24) → Dock 全屏 backdrop(20, 已排除) → TextEdit [118,59 586×416] → WorkBuddy [0,29 1280×696] → 计算器 → MiniMax Code。若 Holo 落点落在 TextEdit 窗口外/边界上，或与其它 layer 0 窗口相交，即 blocked。当前日志未记坐标，无法区分“坐标错误”与“真实遮挡”。
+- **已实施诊断**：`Controller.traceEvent` 的 `model.points` 增加 `quartz`（落点坐标）与 `front`（前台 bundle）；`Desktop.uncovered` 失败时写 `guard.blocked`（area/front/frontApp/最顶层相交窗口 `pid:layer:frame`）。
+- **预期改法（待证据）**：若为落点越界/模型坐标偏差，考虑像单步点击一样改为“仅预览”并提示模型重新定位，或在 `points` 阶段校验落点在前台窗口可见区域内再进入 `prepare`；若为真实遮挡，保持拒绝并改进提示。不得绕过 `uncovered` 安全检查。
+- **验收标准**：日志能判定落点是否在 TextEdit 窗口内；合法落点可完成写入，越界落点不再以难懂文案终止任务而是给出可重试提示。
+
 ## 修复顺序建议（待全部用例跑完后）
 
 1. Q-01（任务级确认）+ Q-02（打断语义）——两者强耦合，T02 中同时出现，先改。
