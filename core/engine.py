@@ -321,7 +321,7 @@ class Engine:
             # An interrupted task is frozen, not a blocking mode: only the
             # explicit resume checkpoint continues it. A fresh start was already
             # converted in tool() by abandoning the old task.
-            if args == {'action': 'resume', 'key': 'resume'} and task.key:
+            if (args == {'action': 'resume', 'key': 'resume'} or args == {'action': 'resume'}) and task.key:
                 # The model never supplies the local checkpoint key or a replacement action.
                 step = dict(index=len(task.calls) + 1, goal=task.goal, key=task.key)
                 task.key, task.parent, task.paused = None, self.codec.response_id, False
@@ -343,14 +343,24 @@ class Engine:
         if not enabled or self.pending or not isinstance(args, dict):
             why = 'disabled' if not enabled else ('busy' if self.pending else 'not_object')
             return self.reject(call, 'step', why=why, keep=bool(self.page_task))
-        action, key = args.get('action'), args.get('key')
+        action, supplied = args.get('action'), args.get('key')
         task = self.page_task
         if action == 'resume':
             return self.reply(call, 'not_paused', False)
-        first = key == 'start'
+        if supplied is None and task is not None and task.paused:
+            return self.reply(call, 'paused', False)
+        # Host-owned protocol: the planner no longer echoes key tokens. Without
+        # a supplied key, no active task starts a first step and an active task
+        # continues with the host's current key.
+        first = supplied == 'start' or (supplied is None and task is None)
+        key = supplied if supplied is not None else (task.key if task is not None else None)
         if first:
-            if task or self.last_voice_turn == self.codec.turn:
-                return self.reject(call, 'step', why='restart', keep=bool(task))
+            if task:
+                # A fresh goal replaces the previous task instead of trapping
+                # the planner behind an opaque restart rejection.
+                if not self.pending and isinstance(args.get('goal'), str):
+                    return self.abandon(notify=False) + self.step(call, args)
+                return self.reject(call, 'step', why='restart', keep=True)
             try:
                 goal = target_text(args.get('goal'))
             except ValueError:
@@ -359,19 +369,24 @@ class Engine:
                 return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target',
                                    why='goal_text')
             task = PageTask(goal, limit=DESKTOP_STEPS if desktop else MAX_STEPS)
+            key = 'start'
             if isinstance(self.codec, ChatCodec):
                 task.chat_request = self.codec.user['content']
         # A Gemini model turn boundary alone is not a speech interruption.
         elif not task:
             # The chain already ended; tell the planner instead of a bare rejection.
             return self.reply(call, 'ended', False, dict(reason='task_ended'))
-        elif not isinstance(key, str) or key != task.key or (not queued and task.parent and task.parent == self.codec.response_id):
+        elif supplied is not None and (not isinstance(key, str) or key != task.key or
+                                       (not queued and task.parent and task.parent == self.codec.response_id)):
             return self.reject(call, 'step', why='key', keep=True)
-        elif action == 'finish' and set(args) == {'action', 'key'}:
+        elif action == 'finish' and set(args) in ({'action', 'key'}, {'action'}):
             self.retired_keys.extend(task.keys)
             self.page_task = None
             self.last_voice_turn = self.codec.turn
             return [event('page_end', completed=True)] + self.reply(call, 'finished', True)
+        if desktop and not first and supplied is None:
+            # The host locates by target text; stray ceremony fields never fail a step.
+            args = {k: v for k, v in args.items() if k not in ('goal', 'key', 'control', 'expect', 'then')}
         focus = desktop and action in FOCUS_ACTIONS
         nav = desktop and action in NAV_ACTIONS
         menu = desktop and action == 'menu'
@@ -387,7 +402,7 @@ class Engine:
             if isinstance(args.get('app'), str) and extra in ('', args['app'].strip().casefold()):
                 args = {k: v for k, v in args.items() if k != 'target'}
         current = desktop and action == 'bind_current'
-        fields = {'action', 'key'}
+        fields = {'action'} | ({'key'} if supplied is not None else set())
         if not current and not menu and not keys:
             fields.add('app' if (focus or nav) else 'target')
         if menu:
@@ -570,7 +585,9 @@ class Engine:
         if name in ('page_step', 'desktop_step'):
             task = self.page_task
             if (name == 'desktop_step' and self.codec.desktop and task and task.paused
-                    and not self.pending and isinstance(args, dict) and args.get('key') == 'start'):
+                    and not self.pending and isinstance(args, dict)
+                    and (args.get('key') == 'start' or
+                         ('key' not in args and isinstance(args.get('goal'), str)))):
                 # A new instruction after an interruption replaces the old task
                 # instead of getting stuck behind resume.
                 return self.abandon(notify=False) + self.step(call, args)
@@ -632,10 +649,8 @@ class Engine:
         tools = [m for m in messages if m['type'] == 'tool']
         if isinstance(self.codec, ChatCodec) and self.page_task and not self.pending and self.codec.decision_done:
             out += self.abandon(notify=False)
-        if self.page_task and not self.pending and not tools and self.codec.decision_done:
-            # The model finished its answer without another step: the task is
-            # over, so the next user utterance is a fresh instruction.
-            out += self.abandon(notify=False)
+        # A realtime model's speech alone never ends a task: the host keeps it
+        # open until an explicit finish/cancel or the local waiting timeout.
         if self.work and not self.pending and not tools and self.codec.decision_done:
             self.end_work()
         if len(tools) > 1:

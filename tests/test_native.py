@@ -618,9 +618,10 @@ class DesktopTests(unittest.TestCase):
         out = self.e.remote({'serverContent': {'turnComplete': True}, 'usageMetadata': {}})
         self.assertNotIn('page_end', [m['type'] for m in out])
         self.assertIsNotNone(self.e.page_task)
-        # A transcript produced after the tool result is still a final answer.
-        self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '处理好了'}]}, 'turnComplete': True}})
-        self.assertIsNone(self.e.page_task)
+        # A transcript produced after the tool result is speech, not an end.
+        out = self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '处理好了'}]}, 'turnComplete': True}})
+        self.assertNotIn('page_end', [m['type'] for m in out])
+        self.assertIsNotNone(self.e.page_task)
 
     def test_unavailable_switch_keeps_task_for_open_retry(self):
         switch, = self.step(action='switch_app', app='文本编辑', key='start', goal='打开文本编辑并新建空白文稿')
@@ -648,6 +649,25 @@ class DesktopTests(unittest.TestCase):
         fresh = self.step('fresh', action='click', target='详情', key='9999aaaa')
         self.assertEqual(fresh[-1]['payload']['toolResponse']['functionResponses'][0]['response'],
                          dict(reason='task_ended', status='ended'))
+        self.assertIsNone(self.e.page_task)
+
+    def test_host_owned_protocol_without_keys(self):
+        first, = self.step('open', action='open_app', app='文本编辑', goal='打开文本编辑并新建文稿')
+        self.assertEqual((first['type'], first['step']), ('native', {'index': 1, 'key': 'start', 'goal': '打开文本编辑并新建文稿'}))
+        self.feedback(first, 'aaaa1111')
+        self.assertIsNotNone(self.e.page_task)
+        # The planner no longer echoes a key; stray goal/control fields are ignored.
+        click = [e for e in self.step('new', action='click', target='新建文稿', goal='打开文本编辑并新建文稿',
+                                      control='invented.ref') if e['type'] == 'capture']
+        self.assertEqual(len(click), 1)
+        job = click[0]
+        self.assertEqual(job['step'], {'index': 2, 'key': 'aaaa1111', 'goal': '打开文本编辑并新建文稿'})
+        self.assertNotIn('control', job)
+        self.points(job)
+        self.feedback(job, 'bbbb2222', 'changed')
+        self.assertIsNotNone(self.e.page_task)
+        finish = self.step('fin', action='finish')
+        self.assertEqual(finish[0]['type'], 'page_end')
         self.assertIsNone(self.e.page_task)
 
     def test_rebind_and_switch_any_step(self):
@@ -1162,13 +1182,16 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(self.e.page_task.paused)
         self.assertEqual(self.e.page_task.goal, '打开文本编辑写入文字')
 
-    def test_spoken_final_turn_ends_task(self):
+    def test_spoken_turn_keeps_task_until_explicit_finish(self):
         self.feedback(self.step()[0])
         self.assertIsNotNone(self.e.page_task)
         out = self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '处理好了'}]},
                                                 'turnComplete': True}})
+        self.assertNotIn('page_end', [m['type'] for m in out])
+        self.assertIsNotNone(self.e.page_task)
+        finish = self.step('done', action='finish')
+        self.assertEqual([m['type'] for m in finish if m['type'] in ('page_end', 'wire')][:1], ['page_end'])
         self.assertIsNone(self.e.page_task)
-        self.assertIn('page_end', [m['type'] for m in out])
 
     def test_cancelled_task_token_cannot_kill_new_job(self):
         self.feedback(self.step()[0])
