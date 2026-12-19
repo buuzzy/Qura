@@ -191,8 +191,14 @@ struct PageRun {
     }
     // A command that never reached the app keeps the same step index and bound
     // window; only the expected key rotates so the planner may choose again.
-    mutating func retry(at time: TimeInterval) -> String? {
-        pause(at: time)
+    // A first step has no prior frame yet, so the caller supplies a fresh one.
+    mutating func retry(at time: TimeInterval, frame: Still? = nil) -> String? {
+        guard time < deadline, index < limit, let base = previous ?? frame, base.taken <= time else { return nil }
+        let key = String(UUID().uuidString.prefix(8)).lowercased()
+        guard issued.insert(key).inserted else { return nil }
+        expected = key
+        if previous == nil { previous = frame }
+        return key
     }
     mutating func consume(_ step: PageStep, call: String, response: String?, time: TimeInterval, batchRoot: String? = nil) -> Bool {
         if let root = batchRoot {

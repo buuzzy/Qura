@@ -818,7 +818,8 @@ class Engine:
         out, details = [], {}
         # A menu/key command that never reached the app keeps the approved task
         # open so the planner can choose another route with the rotated key.
-        retry = status == 'unavailable' and task is not None and job.action in ('menu', 'press_keys')
+        retry = status == 'unavailable' and task is not None and job.action in (
+            'menu', 'press_keys', 'open_app', 'switch_app', 'restore_window')
         if retry:
             observation = 'failed'
         if (status in ('posted', 'rechecked', 'not_executed') or retry) and (job.models or task) and job.call:

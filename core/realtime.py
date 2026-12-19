@@ -202,6 +202,9 @@ class Codec:
         self.speaking = self.need_continue = False
         self.decision_done = False
         self.decision_output = False
+        # A Gemini response that called a tool may still stream the tail of its
+        # own audio/transcript afterwards; that tail is not a spoken answer.
+        self.tool_cycle = False
         # A dict doubles as a bounded insertion-ordered set of retired turn IDs.
         self.old_responses: dict[str, None] = {}
         self.commits: dict[str, None] = {}
@@ -310,6 +313,11 @@ class Codec:
     def result(self, call_id: str, name: str, status: str, resume: bool = True,
                details: dict | None = None) -> list[dict]:
         result = {**(details or {}), 'status': status}
+        if self.gemini:
+            # A tool answer opens a new decision cycle: trails of the calling
+            # response must not be mistaken for a spoken final answer.
+            self.tool_cycle = False
+            self.decision_output = False
         if name in studio.ACTIONS and 'next_key' in result:
             self.decision_output = False
         if self.gemini:
@@ -359,9 +367,14 @@ class Codec:
                 return [event('online')]
             return []
         out = self._google(data) if self.gemini else self._ali(data)
+        tools = any(m['type'] == 'tool' for m in out)
+        if any(m['type'] in ('interrupt', 'turn_cancelled') for m in out):
+            self.tool_cycle = False
         if any(m['type'] in ('interrupt', 'turn_cancelled', 'tool') for m in out):
             self.decision_output = False
-        elif any(m['type'] in ('audio', 'caption') for m in out):
+            if tools:
+                self.tool_cycle = True
+        elif any(m['type'] in ('audio', 'caption') for m in out) and not self.tool_cycle:
             self.decision_output = True
         return out
 
@@ -443,8 +456,10 @@ class Codec:
                              args=_args(call.get('args', {}))))
         if complete:
             # A tool-only turn can close before the model has considered its result.
-            self.decision_done = finished and not calls and (self.decision_output or any(
-                m['type'] in ('audio', 'caption') for m in out))
+            # Only output from a response without a tool call can be a final answer.
+            self.decision_done = finished and not calls and not self.tool_cycle and (
+                self.decision_output or any(m['type'] in ('audio', 'caption') for m in out))
+            self.tool_cycle = False
             self.transcript = ''
             self.in_turn = content.get('interactionStatus') == 'IN_PROGRESS'
             if not self.voice_events and not self.in_turn:

@@ -861,9 +861,12 @@ struct PointerPlan {
                     let result = await self.scope.perform(action, app: name, deadline: until)
                     try self.check(current)
                     if result != "posted" {
+                        if result == "unavailable",
+                           await self.retryFailedNative(current, action: action, code: "appUnavailable") { return }
                         self.record(current, result == "rejected" ? .rejected : (result == "timeout" ? .timeout : .unavailable))
                         self.reset(); self.finish(current.id, result, recorded: true)
-                        self.notice(result == "rejected" ? "应用未授权或名称不唯一" : "操作不可用 · 请检查窗口数量和辅助功能")
+                        self.notice(result == "rejected" ? "应用未授权或名称不唯一" :
+                                    (result == "timeout" ? "操作超时，请重试" : "应用当前不可用 · 请检查是否已退出或窗口未打开"))
                         return
                     }
                 }
@@ -893,27 +896,36 @@ struct PointerPlan {
                 }
                 current.activating = false
                 current.source?.stream.reserve()
-                try await                 self.observe(current, before: nil, spots: [])
+                try await self.observe(current, before: nil, spots: [])
             } catch {
                 if !Task.isCancelled {
                     let code = problemCode(error)
-                    if code == "menuItem", self.retryFailedNative(current) { return }
+                    if code == "menuItem", await self.retryFailedNative(current, action: action, code: code) { return }
                     self.fail(current, code, status: "stale")
                 }
             }
         }
     }
 
-    // A menu command that never reached the app (unknown or ambiguous path)
-    // keeps the task and binding alive with a fresh key for another route.
-    private func retryFailedNative(_ current: Job) -> Bool {
-        guard job === current, !current.posted, current.menu != nil, let step = current.step,
-              var run = pageRun, run.index == step.index, let key = run.retry(at: now()) else { return false }
+    // A native command that never reached the app (unknown menu path, app not
+    // running, …) keeps the task alive with a fresh key so the planner can try
+    // another route instead of losing the approved task.
+    private func retryFailedNative(_ current: Job, action: String, code: String) async -> Bool {
+        let retryable = ["menu", "press_keys", "open_app", "switch_app", "restore_window"]
+        guard job === current, !current.posted, retryable.contains(action), let step = current.step,
+              let run0 = pageRun, run0.index == step.index, now() < run0.deadline else { return false }
+        var frame: Still?
+        if run0.previous == nil {
+            guard let source = current.source else { return false }
+            do { frame = try await source.capture(detail: true, isolated: nil) } catch { return false }
+        }
+        guard job === current, !current.posted, var run = pageRun, run.index == step.index,
+              let key = run.retry(at: now(), frame: frame) else { return false }
         pageRun = run
         current.awaitingFeedback = true
-        current.summary = "原生命令不可用 · 请换一种方式"
+        current.summary = code == "menuItem" ? "原生命令不可用 · 请换一种方式" : "应用当前不可用 · 请换一种方式"
         record(current, .unavailable)
-        Trace.log("operation.retry", ["id": current.id, "step": step.index])
+        Trace.log("operation.retry", ["id": current.id, "step": step.index, "code": code])
         send(["type": "finish", "id": current.id, "status": "unavailable", "nextKey": key])
         timeout(current, after: 4)
         return true

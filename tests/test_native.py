@@ -607,6 +607,34 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(keys[0]['action'], 'press_keys')
         self.assertEqual(self.e.page_task.key, None)
 
+    def test_trailing_transcript_after_tool_call_does_not_end_task(self):
+        # Gemini streams the tail of its own spoken reply after a toolCall in
+        # the same response; the later turnComplete is not a spoken answer.
+        self.e.remote({'serverContent': {'modelTurn': {'parts': [{'inlineData': {'mimeType': 'audio/pcm', 'data': 'AA=='}}]}}})
+        first, = self.step()
+        self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '编辑。'}]}}})
+        self.feedback(first)
+        self.assertIsNotNone(self.e.page_task)
+        out = self.e.remote({'serverContent': {'turnComplete': True}, 'usageMetadata': {}})
+        self.assertNotIn('page_end', [m['type'] for m in out])
+        self.assertIsNotNone(self.e.page_task)
+        # A transcript produced after the tool result is still a final answer.
+        self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '处理好了'}]}, 'turnComplete': True}})
+        self.assertIsNone(self.e.page_task)
+
+    def test_unavailable_switch_keeps_task_for_open_retry(self):
+        switch, = self.step(action='switch_app', app='文本编辑', key='start', goal='打开文本编辑并新建空白文稿')
+        out = self.feedback(switch, '1234abcd', status='unavailable', observation='failed')
+        self.assertIn(dict(type='page_ready', id=switch['id']), out)
+        self.assertEqual(self.e.page_task.key, '1234abcd')
+        response = out[-1]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertEqual((response['status'], response['observation'], response['next_key']),
+                         ('unavailable', 'failed', '1234abcd'))
+        reopen = [event for event in self.step('again', action='open_app', app='文本编辑', key='1234abcd')
+                if event['type'] == 'native']
+        self.assertEqual([(event['action'], event['app']) for event in reopen], [('open_app', '文本编辑')])
+        self.assertEqual(self.e.page_task.key, None)
+
     def test_retired_key_reports_ended(self):
         self.feedback(self.step()[0])
         menu, = self.step('m', action='menu', key='0123abcd', menu='文件>新建')
