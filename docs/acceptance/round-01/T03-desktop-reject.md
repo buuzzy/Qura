@@ -41,3 +41,13 @@
 
 - **通过**：期望 1–5 全部满足，日志与上述一致。
 - **部分通过 / 失败**：记录实际现象、阶段与对应日志事件，归入 `ISSUES.md`。
+
+## 首轮实测（10:09:55–10:10:25，未完成，待重测）
+
+- 环境：`mode=desktop`、`apps=["Calculator.app"]`、`model=gemini-live-1`；`audio.open vp=true`，启动期路由变化已自动恢复（`audio.config_restarted`）；无 `audio.vp_failed` / `overload` / `fault`。
+- 异常：模型**没有调用任何工具**，直接口头拒绝两次，因此「核对桌面任务」确认框从未出现，取消流程未被测到：
+  1. 回复 1（10:10:04）：`抱歉，我无法操作桌面或执行查找本地项目的操作。`
+  2. 回复 2（10:10:23）：`抱歉，我无法操作应用或执行点击操作。`
+- 日志证据：15 行（`T03-attempt1.trace.jsonl`）；`model.native=0`、`model.capture=0`、`model.points=0`、`prompt=0`、`ui.finish=0`；只有 `core.interrupt` 2 次与 `model.caption` 5 段。
+- 初步判断：与 T02 同一版本、同一 `desktop` 模式在 10:03 能正常触发 `model.native open_app step=true`；本轮连工具调用都没有，属于模型侧未走工具路径（或语音转写偏差），**不是拒绝确认流程的失败**，需要重测确认是否稳定复现。
+- 待确认：用户当时实际说出的指令内容（回复 1 提到“查找本地项目”，与脚本文案不符）。
