@@ -101,8 +101,7 @@ enum PagePolicy {
     }
 }
 
-/// An unapproved first step has no PageRun. Only the native mouse-up handler
-/// creates one. A fresh, single-use key is issued after each changed frame.
+/// The host chooses the scope and budget. A step cannot change either.
 struct PageStep {
     let goal: String
     let index: Int
@@ -110,7 +109,7 @@ struct PageStep {
     init?(_ packet: Packet) {
         guard packet.count == 3, let goal = packet["goal"] as? String, !goal.isEmpty,
               goal == goal.trimmingCharacters(in: .whitespacesAndNewlines), goal.unicodeScalars.count <= 40,
-              let index = Spot.integer(packet["index"]), (1...PageRun.limit).contains(index),
+              let index = Spot.integer(packet["index"]), (1...PageRun.desktopLimit).contains(index),
               let key = packet["key"] as? String,
               index == 1 ? key == "start" : key.range(of: #"\A[a-f0-9]{8}\z"#, options: .regularExpression) != nil
         else { return nil }
@@ -119,7 +118,11 @@ struct PageStep {
 }
 
 struct PageRun {
-    static let limit = 8
+    static let desktopLimit = 16
+    static let desktopSeconds = 150
+    static let pageLimit = 8
+    let limit: Int
+    private let isDesktop: Bool
     let goal: String
     let deadline: TimeInterval
     private(set) var index = 1
@@ -128,6 +131,19 @@ struct PageRun {
     private var issued: Set<String> = []
     private(set) var previous: Still?
     private var lastSpots: [Spot] = []
+    private var refreshStreak = 0
+    var canRefresh: Bool {
+        isDesktop && previous != nil && expected == nil && index > 1 && index < limit && refreshStreak < 2
+    }
+
+    // A stable view with no verifiable effect may support a different decision,
+    // never another attempt from the original plan. Binding and page gestures
+    // are not eligible for this fallback.
+    func feedback(_ observation: String, posted: Bool, stable: Bool, actionable: Bool) -> String {
+        guard posted, stable, actionable, canRefresh,
+              observation == "unknown" || observation == "unchanged" else { return observation }
+        return "uncertain"
+    }
 
     func consistent(_ frame: Still, spots: [Spot], action: PointerAction) -> Bool {
         guard expected == nil, frame.taken < deadline, action != .point,
@@ -140,27 +156,48 @@ struct PageRun {
         let point = first.quartz(frame.viewport), prior = last.quartz(frame.viewport)
         return action.scroll != nil || hypot(prior.x - point.x, prior.y - point.y) >= 5
     }
-    init(goal: String, call: String, response: String?, time: TimeInterval) {
-        self.goal = goal; deadline = time + 90; calls = [(call, response)]
+    init(goal: String, call: String, response: String?, time: TimeInterval, desktop: Bool = false) {
+        isDesktop = desktop
+        limit = desktop ? Self.desktopLimit : Self.pageLimit
+        deadline = time + (desktop ? TimeInterval(Self.desktopSeconds) : 90)
+        self.goal = goal; calls = [(call, response)]
     }
-    mutating func advance(observation: String, frame: Still, spots: [Spot], time: TimeInterval) -> String? {
+    mutating func advance(observation: String, frame: Still, spots: [Spot], time: TimeInterval, resuming: Bool = false) -> String? {
         let desktop = frame.viewport == frame.display.quartz
-        let verified = desktop && ((["focused", "navigated"].contains(observation) && spots.isEmpty)
+        let refresh = observation == "refreshed" && !resuming && canRefresh && spots.isEmpty
+        let uncertain = observation == "uncertain" && canRefresh && !resuming && spots.count <= 2
+        let verified = desktop && (refresh || uncertain || (["focused", "background", "navigated"].contains(observation) && spots.isEmpty)
             || (observation == "entered" && spots.count == 1))
         let changed = observation == "changed" || (observation == "window_changed" && frame.viewport == frame.display.quartz)
         guard expected == nil, verified || (changed && (1...2).contains(spots.count)),
-              time < deadline, (index < Self.limit), frame.taken > (previous?.taken ?? -.infinity),
+              time < deadline, (index < limit), frame.taken > (previous?.taken ?? -.infinity),
               frame.taken <= time, time - frame.taken < 2 else { return nil }
         let key = String(UUID().uuidString.prefix(8)).lowercased()
         guard issued.insert(key).inserted else { return nil }
-        previous = frame; lastSpots = spots; expected = key
+        previous = frame
+        if refresh || uncertain { refreshStreak += 1; if uncertain { lastSpots = spots } }
+        else if !resuming { lastSpots = spots; refreshStreak = 0 }
+        expected = key
         return key
     }
-    mutating func consume(_ step: PageStep, call: String, response: String?, time: TimeInterval) -> Bool {
-        guard time < deadline, index < Self.limit, step.goal == goal, step.index == index + 1,
+    // A pause invalidates even a key already in flight. Its replacement stays
+    // on the local pipe and is consumed by a read-only checkpoint review.
+    mutating func pause(at time: TimeInterval) -> String? {
+        guard previous != nil, time < deadline, (index < limit) else { return nil }
+        let key = String(UUID().uuidString.prefix(8)).lowercased()
+        guard issued.insert(key).inserted else { return nil }
+        expected = key
+        return key
+    }
+    mutating func consume(_ step: PageStep, call: String, response: String?, time: TimeInterval, batchRoot: String? = nil) -> Bool {
+        if let root = batchRoot {
+            guard isDesktop, let start = calls.lastIndex(where: { $0.0 == root }), calls.count - start <= 3,
+                  calls[start...].allSatisfy({ $0.1 == response }) else { return false }
+        }
+        guard time < deadline, (index < limit), step.goal == goal, step.index == index + 1,
               let previous, previous.taken <= time, !call.isEmpty,
               let expected, expected == step.key,
-              !calls.contains(where: { $0.0 == call || (response != nil && $0.1 == response) }) else { return false }
+              !calls.contains(where: { $0.0 == call || (batchRoot == nil && response != nil && $0.1 == response) }) else { return false }
         self.expected = nil; index += 1; calls.append((call, response))
         return true
     }

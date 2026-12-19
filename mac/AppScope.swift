@@ -18,11 +18,11 @@ struct AppScope {
             for key in ["CFBundleDisplayName", "CFBundleName"] {
                 if let label = bundle.object(forInfoDictionaryKey: key) as? String { labels.append(label) }
             }
-            let aliases = [["飞书", "feishu"], ["微信", "wechat"], ["计算器", "calculator"], ["文本编辑", "textedit"],
-                           ["google chrome", "chrome", "谷歌浏览器"], ["safari", "safari浏览器"], ["microsoft edge", "edge"]]
-            var keys = Set(labels.map { $0.lowercased() })
-            for group in aliases where !keys.isDisjoint(with: group) { keys.formUnion(group) }
-            names = keys
+            labels.append(FileManager.default.displayName(atPath: path.path))
+            for key in ["CFBundleDisplayName", "CFBundleName"] {
+                if let raw = bundle.infoDictionary?[key] as? String { labels.append(raw) }
+            }
+            names = Set(labels.map { $0.lowercased() }.filter { !$0.isEmpty })
         }
         func matches(_ app: NSRunningApplication) -> Bool {
             app.bundleIdentifier == id && app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url && !app.isTerminated
@@ -31,6 +31,56 @@ struct AppScope {
     var entries: [Entry] = []
     var quick = false
     var closeTabs = false
+    // Only the microphone entry point opts into discovery. A picker scope never expands.
+    var discover = false
+    var temporary: Set<URL> = []
+    // Only the current task review grants ordinary interaction. Remembering
+    // the app or selecting quick navigation is not a grant for future tasks.
+    private(set) var taskApps: [URL: String] = [:]
+    mutating func approveTask(_ entry: Entry) {
+        guard entries.contains(where: { $0.url == entry.url && $0.id == entry.id }) else { return }
+        taskApps[entry.url] = entry.id
+    }
+    func allowsTask(_ entry: Entry) -> Bool {
+        taskApps[entry.url] == entry.id && entries.contains(where: { $0.url == entry.url && $0.id == entry.id })
+    }
+    func allowsNavigation(_ entry: Entry) -> Bool {
+        allowsTask(entry) || (quick && !discover && entries.contains(where: { $0.url == entry.url && $0.id == entry.id }))
+    }
+    mutating func endTask() {
+        taskApps.removeAll()
+        let expired = temporary
+        entries.removeAll { expired.contains($0.url) }
+        temporary.removeAll()
+    }
+    mutating func grant(_ entry: Entry, remember: Bool) {
+        guard discover, !entries.contains(where: { $0.url == entry.url }) else { return }
+        entries.append(entry)
+        if !remember { temporary.insert(entry.url) }
+    }
+    @MainActor func candidate(_ name: String) throws -> Entry {
+        let key = name.lowercased()
+        if key == "当前", let front = NSWorkspace.shared.frontmostApplication, let url = front.bundleURL,
+           let entry = Entry(url), entry.matches(front), discover || entries.contains(where: { $0.matches(front) }) {
+            return entry
+        }
+        if !discover || entries.contains(where: { $0.names.contains(key) }) { return try resolve(name) }
+        guard !key.isEmpty, !key.contains("/"), !key.contains(":"), key.count <= 64 else { throw Problem("appScope") }
+        let roots = ["/System/Applications", "/System/Applications/Utilities", "/Applications", "/Applications/Utilities"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } + [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        var urls = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.bundleURL }
+        for root in roots {
+            urls += (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        }
+        var matches: [URL: Entry] = [:]
+        for url in Set(urls) where url.pathExtension == "app" {
+            guard let entry = Entry(url), entry.names.contains(key) else { continue }
+            matches[entry.url] = entry
+            if matches.count > 1 { throw Problem("ambiguousApp") }
+        }
+        guard let entry = matches.values.first else { throw Problem("missingApp") }
+        return entry
+    }
 
     @MainActor static func choose(clicks: Bool) -> AppScope? {
         let picker = NSOpenPanel()
@@ -38,7 +88,7 @@ struct AppScope {
         picker.directoryURL = URL(fileURLWithPath: "/Applications")
         picker.allowsMultipleSelection = true
         picker.treatsFilePackagesAsDirectories = false
-        picker.message = "整个主屏（包括其他可见窗口）将共享。仅所选应用可免确认启动、切换、最小化和恢复。启用屏幕操作后可跨应用逐步执行（每项最多 8 步 / 90 秒），普通鼠标操作逐步确认。填写空白框会本地核对内容，搜索可能即时联网。只选可信应用。"
+        picker.message = "本次只允许操作所选应用，但仍会共享整个主屏和麦克风。所选应用可免确认启动、切换、最小化和恢复。请只选可信应用，停止共享后授权失效。"
         picker.prompt = "授权并开始共享"
         let option = NSButton(checkboxWithTitle: "免确认返回、前进及切换侧栏", target: nil, action: nil)
         let tabs = NSButton(checkboxWithTitle: "免确认关闭前台浏览器标签（可能丢失网页进度）", target: nil, action: nil)
@@ -58,6 +108,19 @@ struct AppScope {
         let key = label.lowercased()
         return role == "AXButton" && ["返回", "后退", "前进", "显示侧栏", "隐藏侧栏", "back", "forward", "show sidebar", "hide sidebar"].contains(key)
             && [key, key + "按钮", "点击" + key, "点击" + key + "按钮"].contains(target.lowercased())
+    }
+    @MainActor static func taskGesture(_ action: PointerAction, role: String, label: String, target: String, native: Bool) -> Bool {
+        if action.scroll != nil { return ["AXScrollArea", "AXWebArea", "AXList", "AXTable"].contains(role) }
+        // An AX hit on a visual prediction must still name the predicted control.
+        // Blank-field writes require the original AX match, not just a coordinate.
+        guard native || action == .click || action == .hover else { return false }
+        let item = NativeTarget.Item(role, label, search: action == .search)
+        guard (try? NativeTarget.resolve([item], target: target, action: action)) == 0 else { return false }
+        if action == .click {
+            let effects = #"保存|覆盖|替换|导出|上传|分享|关闭|退出|重置|丢弃|清除|确认|确定|\b(save|overwrite|replace|export|upload|share|close|quit|reset|discard|clear|confirm|ok)\b"#
+            return label.precomposedStringWithCompatibilityMapping.range(of: effects, options: [.regularExpression, .caseInsensitive]) == nil
+        }
+        return action == .hover || action.isField
     }
     @MainActor func allows(_ control: ClickGuard.Control, pid: pid_t, target: String) -> Bool {
         guard quick, Self.simpleButton(control.role, control.label, target),
@@ -141,26 +204,53 @@ struct AppScope {
 @MainActor struct DesktopFocus {
     let entry: AppScope.Entry
     let focus: FocusedWindow
-    let surface: Surface
+    private(set) var surface: Surface
     let display: DisplayMap
 
+    // Preserve the original AX object and explicit-window selection policy.
+    // Only a read-only observation may adopt the new geometry.
+    func updatingGeometry(to latest: Surface) throws -> Self {
+        guard surface.sameWindow(as: latest) else { throw Problem("focus") }
+        var copy = self
+        copy.surface = latest
+        try copy.validate()
+        return copy
+    }
+
+    private(set) var background = false
+    func latestSurface() throws -> Surface {
+        try focus.validate(background: background)
+        let desk = Desktop()
+        if background { return try desk.uniqueSurface(pid: focus.pid, on: display) }
+        return try desk.foregroundSurface(on: display)
+    }
+    init(background entry: AppScope.Entry, display: DisplayMap) throws {
+        let pinned = try FocusedWindow(background: entry)
+        self.entry = entry; self.display = display; focus = pinned
+        explicitWindow = false; background = true
+        surface = try Desktop().uniqueSurface(pid: pinned.pid, on: display)
+        try validate()
+    }
     private let explicitWindow: Bool
-    init(entry: AppScope.Entry, display: DisplayMap, choice: WindowChoice? = nil) throws {
+    init(entry: AppScope.Entry, display: DisplayMap, choice: WindowChoice? = nil, current: FocusedWindow? = nil) throws {
         let front = try FocusedWindow()
         guard entry.matches(front.app) else { throw Problem("focus") }
         if let choice {
             guard CFEqual(front.window, choice.window), front.pid == choice.app.processIdentifier else { throw Problem("focus") }
             try choice.validate()
         }
-        explicitWindow = choice != nil
+        if let current {
+            try current.validate()
+            guard choice == nil, current.pid == front.pid, CFEqual(current.window, front.window) else { throw Problem("focus") }
+        }
+        explicitWindow = choice != nil || current != nil
         self.entry = entry; self.display = display; focus = front
         surface = try Desktop().foregroundSurface(on: display)
         try validate()
     }
     func validate() throws {
-        try focus.validate()
         guard entry.matches(focus.app), surface.pid == focus.pid,
-              try Desktop().foregroundSurface(on: display) == surface,
+              try latestSurface() == surface,
               Access.read(focus.window, "AXMinimized") as? Bool == false,
               let windows = Access.read(focus.root, "AXWindows") as? [AXUIElement], windows.count <= 12
         else { throw Problem("focus") }
@@ -185,7 +275,7 @@ struct AppScope {
                                       Int(((y - viewport.minY) * 1000 / viewport.height).rounded())) else { continue }
                 let p = spot.quartz(viewport)
                 let patch = CGRect(x: p.x - 50, y: p.y - 50, width: 100, height: 100)
-                if (try? desk.uncovered(patch)) == surface { samples.append(spot) }
+                if background || (try? desk.uncovered(patch)) == surface { samples.append(spot) }
             }
         }
         return samples
@@ -205,6 +295,16 @@ struct AppScope {
             } catch is CancellationError { throw CancellationError() }
             catch { reason = problemCode(error) == "windowChoice" ? "windowChoice" : "focus" }
             try await Task.sleep(nanoseconds: 150_000_000)
+        }
+        if let app = NSWorkspace.shared.frontmostApplication, entry.matches(app) {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, 0.12)
+            if let window = Access.element(root, "AXFocusedWindow"),
+               Access.read(window, "AXModal") as? Bool == true ||
+               ["AXDialog", "AXSystemDialog"].contains(Access.read(window, "AXSubrole") as? String ?? "") ||
+               !(Access.read(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty {
+                throw Problem("startupPanel")
+            }
         }
         throw Problem(reason)
     }
