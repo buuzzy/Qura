@@ -121,6 +121,30 @@
   - 可选：应用启动后若检测到 `AXSheet`/打开面板，提示“请先新建空白文稿后再说一次”。
 - **验收标准**：不会再出现面板状态下硬写入；用户能得到明确“请先新建空白文档”的指引，或应用能自动完成新建空白文稿。
 
+## Q-12 后续 `desktop_step` 参数被引擎拒绝（`code=step`）且无法事后定位原因
+
+- **来源**：T04 第二次实测（`T04-attempt2.trace.jsonl`，10:21:04 与 10:21:22）
+- **优先级**：高（直接阻塞 type_text 写入任务）
+- **现象与日志**：第 1 步打开/绑定文本编辑成功进入 `page_ready` 后 0.8 秒内，引擎即拒绝下一步：`core.page_end completed=false`、`activity 连续任务 · 连续操作已停止`、`core.hint code=step`、`notice 已停止连续操作，请核对画面后再发指令`；全程没有 `model.capture`，说明在 `Engine.step()` 参数校验即被拒（`reject(call, 'step', 'invalid_arguments')`），type_text 从未开始。
+- **背景原因**：
+  - `core/engine.py` `step()` 对每步参数集合有严格白名单：`fields = {action, key, target}` + `text`（输入时）+ `app`（原生动作时）；`goal` 只允许首步；`key` 必须等于上一步 `next_key`；任一不符即 `invalid_arguments` 并 `abandon()` 整个 `page_task`。
+  - Gemini 在多步任务中容易在后续步骤继续携带 `goal`、或把目标/动作写成其它字段，一次不合规就使整项任务终止（过于严格且无重试机会）。
+  - 验收日志只在 `model.capture` 阶段记录，被拒调用无任何字段摘要，无法诊断具体违规项。
+- **预期改法**：
+  1. 日志：在 `Engine.reject`/`step` 拒绝时记录被拒 `name`、`action` 与参数键集合（不记录敏感文本），包括 `reason`（如 `goal_not_allowed`/`stale_key`/`bad_field`）与当前 `step.index/key`，归档后可直接定位。
+  2. 容错：对后续步骤误带 `goal`（内容与任务 goal 相同）做忽略而非直接整任务失败；`key` 允许仅一次 N-1 容错或明确回传 `invalid_arguments` 让模型在同一任务内纠正一次，而不是 `abandon()`。
+  3. Prompt：在 STEP_PROMPT 用更强约束/示例强调“后续步骤仅 `{action,key,target,text}`，不带 goal/app”。
+- **验收标准**：type_text 第 2 步能被正常接受并生成 `model.capture`；若模型真发错参数，日志能给出具体违规字段；不因可纠正的小错终止整个任务。
+
+## Q-13 实时连接中途断开（“连接失败，请检查网络和模型配置”）
+
+- **来源**：T04 第二次实测（10:20:31 `session.halt reason=连接失败，请检查网络和模型配置`）
+- **优先级**：中（稳定性）
+- **现象与日志**：任务第 1 步执行中，模型连接中断，共享被终止并提示该文案；随后手动重开可恢复（10:20:46 新会话正常）。日志仅记录 `session.halt` 与 `notice`，没有区分底层原因（网络、HTTP 429/5xx、provider GoAway/expired、token 过期等）。
+- **背景原因**：`mac/Controller.swift` `link.receive` 遇到 `error`/`fault` 统一映射为 halt 文案；`core/engine.py` 对 `fault` 会置 `codec=None`；缺少错误码/原因分类记录。
+- **预期改法**：在 `session.halt`/`core.fault` 日志中保留结构化 `code`（如 `network`/`http429`/`expired`/`protocol`）；对可重连错误提供“一键恢复当前共享（重新握手）”的轻量路径；文案区分“网络中断”与“配置/密钥问题”。
+- **验收标准**：断线原因可从日志判断；短暂网络抖动后能一键恢复且不影响已授权作用域。
+
 ## 修复顺序建议（待全部用例跑完后）
 
 1. Q-01（任务级确认）+ Q-02（打断语义）——两者强耦合，T02 中同时出现，先改。
