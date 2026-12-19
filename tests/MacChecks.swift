@@ -158,6 +158,7 @@ private struct CheckFailure: Error {
         try check(!FieldEntry.permits(role: "AXTextField", subrole: "AXSecureTextField", labels: "标题", search: false), "secure field")
         try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "地址栏", search: false), "address field")
         try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "标题", search: true), "not search")
+        try check(FieldEntry.permits(role: "AXTextArea", subrole: "", labels: "文档正文", search: false), "document body")
         try check(ActivityEvent.Stage.observation("entered") == .entered, "field readback")
         try check(ActivityEvent.Stage.observation("navigated") == .navigated, "navigation readback")
         let id = UUID()

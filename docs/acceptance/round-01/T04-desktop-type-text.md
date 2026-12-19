@@ -82,3 +82,10 @@
 - 过程：10:34:41 授权 TextEdit → 10:34:50 用户开口（`core.interrupt`）→ 10:34:55 `model.native open_app TextEdit step=true` → 确认 → 10:34:58 `ui.finish posted focused`、`core.page_ready` → **2.4 秒后** 10:35:00.740 引擎拒绝第 2 步，`core.hint code=step` 且首次带上 `why`：**`fields:action,app,key,target,text;want:action,key,target,text`** → `core.page_end completed=false`、`连续操作已停止`、`请求被拒绝`。
 - **根因（Q-12）**：模型第 2 步 `type_text` 在 `action,key,target,text` 之外多带了一个 `app`（复述已绑定的应用），引擎严格字段集合校验判定 `invalid_arguments`，直接 `abandon()` 整个任务。只要模型习惯性带 `app`，T04 每次都会在第 2 步停止——与用户“每次都是”一致。
 - 修复：`core/engine.py` `step()` 对非 native 动作（鼠标/输入）丢弃多余的 `app` 字段（该字段只在 native 步骤有意义，绑定应用由首步固定），其他多余字段（如 `goal`）仍严格拒绝；`STEP_PROMPT`/`TASK_PROMPT` 补充“输入步骤不传 app”；新增 2 条回归测试（多带 app 的 type_text 被接受并拿到 next_key；多带 goal 仍被拒且 why 正确）。90 项测试全过。
+
+## 第六次实测（10:36:48–10:37:51，突破到本机控件校验，定位 Q-16 并已修复）
+
+- 日志：`T04-attempt6.trace.jsonl`（41 行）。
+- 进展：Q-12 修复生效——10:37:30 第 1 步成功 `page_ready`；10:37:35 第 2 步 `model.capture type_text`（`step={index:2,key:8524734e,target:空白文档区域}`）**成功进入 Holo 定位**；10:37:39 `model.points` 返回唯一有效落点（`executable=true`）。但随即 10:37:39.254 本机回报 `操作不可用`、`ui.finish status=stale`、提示“请使用有标签、可编辑且为空的普通文本框或搜索框”，`core.page_end completed=false`，未写入。
+- **根因（Q-16）**：`mac/FieldEntry.swift` `inspect()` 的两条 guard 与 TextEdit 文档正文区的真实 AX 属性不符（本机探针实测）：正文区是 `AXTextArea`，`AXTitle/AXDescription/AXHelp/AXPlaceholderValue` 全为空，且**根本没有 `AXEnabled` 属性**。于是 `Access.read(item,"AXEnabled") as? Bool == true` 恒失败；空标签 `ClickGuard.eligible("")` 也为 false → 抛 `Problem("field")`，被 `Locator` 映射为 `stale`。
+- 已修复：`AXEnabled` 仅在显式为 `false` 时拒绝（缺失视为可用）；无标签的 `AXTextArea` 以“文档正文”作为显示名（`AXTextField`/搜索框仍必须有标签，`AXSecureTextField`、`AXProtectedContent`、敏感词规则不变）。`MacChecks` 补 `document body` 用例；90 项离线测试全过。

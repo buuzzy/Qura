@@ -165,6 +165,17 @@
 - **预期改法（已实施）**：`Outbox.append` 区分 mic 帧与控制包：`entries.count >= 20` 时 mic 帧直接丢弃（丢一帧语音可接受）；控制包上限提高到 64，只有控制包也堆到 64 才报 overload。
 - **验收标准**：用户说话/模型回话并发期间不再出现“待发送数据积压，已停止共享”；`MacChecks` 覆盖 mic 丢帧与控制包 64 上限。
 
+## Q-16 【已修复·待重测】TextEdit 文档正文区被本机 FieldEntry 拒绝（`AXEnabled` 缺失 + 正文区无标签）
+
+- **来源**：T04 第六次实测（`T04-attempt6.trace.jsonl`，10:37:39）
+- **优先级**：高（阻塞 type_text 写入验证；任何以 `AXTextArea` 承载正文的应用都会中）
+- **现象与日志**：`model.capture type_text` → Holo 定位 4 秒 → `model.points executable=true` → 立即 `操作不可用`、`ui.finish status=stale`、提示“请使用有标签、可编辑且为空的普通文本框或搜索框”、`core.page_end completed=false`。全程无鼠标/键盘事件，未写入。
+- **背景原因（本机 AX 探针实测 TextEdit `未命名` 窗口）**：正文区 `AXTextArea`：`subrole=""`、`title=""`、`desc=""`、`help=""`、`placeholder=""`、`value=""`（空）、`setValue=true`、`AXEnabled` 属性不存在。而 `mac/FieldEntry.swift` 的 `inspect()`：
+  1. `Access.read(item, "AXEnabled") as? Bool == true` 对缺失属性恒为 false → 直接拒绝；
+  2. `labels` 为空时 `label=""`，`permits` 内 `ClickGuard.eligible("")` 为 false → 拒绝。
+- **预期改法（已实施）**：`AXEnabled` 仅在显式为 `false` 时拒绝（缺失视为可用）；无标签的纯 `AXTextArea`（非搜索、非安全、非保护内容）以“文档正文”作为显示名并照常走 `permits`（角色、子角色、敏感词、可写、空值、均满足）；`AXTextField`/搜索框仍必须有标签，安全边界不变。`MacChecks` 增 `FieldEntry.permits(role:"AXTextArea", subrole:"", labels:"文档正文", search:false)` 用例。
+- **验收标准**：对 TextEdit 空白文档执行 type_text 能通过 `inspect()`，写后读回 `observation=entered`，文档中出现且仅出现指定文字；密码框、带敏感词的控件仍被拒绝。
+
 ## 修复顺序建议（待全部用例跑完后）
 
 1. Q-01（任务级确认）+ Q-02（打断语义）——两者强耦合，T02 中同时出现，先改。

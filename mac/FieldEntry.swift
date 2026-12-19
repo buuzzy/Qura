@@ -30,15 +30,24 @@ import ApplicationServices
         guard AXUIElementGetPid(item, &pid) == .success, pid == binding.focus.pid,
               let window = Access.element(item, "AXWindow"), CFEqual(window, binding.focus.window),
               let role = Access.read(item, "AXRole") as? String,
-              Access.read(item, "AXEnabled") as? Bool == true,
+              // Document bodies such as TextEdit's AXTextArea do not report
+              // AXEnabled at all; treat a missing value as usable and only
+              // reject an explicit false.
+              Access.read(item, "AXEnabled") as? Bool != false,
               Access.read(item, "AXProtectedContent") as? Bool != true else { throw Problem("field") }
         var raw: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(item, "AXSubrole" as CFString, &raw)
         guard status == .attributeUnsupported || status == .noValue || (status == .success && (raw as? String) != nil) else { throw Problem("field") }
         let subrole = raw as? String ?? ""
         let labels = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"].compactMap { Access.read(item, $0) as? String }.filter { !$0.isEmpty }
-        let label = labels.first ?? (subrole == "AXSearchField" || role == "AXSearchField" ? "搜索框" : "")
-        guard permits(role: role, subrole: subrole, labels: labels.isEmpty ? label : labels.joined(separator: " "), search: search),
+        // TextEdit-style document bodies expose an untitled AXTextArea. Its
+        // only label is the window title, so name the plain document body
+        // explicitly; text fields and search fields still require a label.
+        let fallback = (role == "AXSearchField" || subrole == "AXSearchField") ? "搜索框"
+            : (role == "AXTextArea" ? "文档正文" : "")
+        let label = labels.first ?? fallback
+        guard !label.isEmpty,
+              permits(role: role, subrole: subrole, labels: labels.isEmpty ? label : labels.joined(separator: " "), search: search),
               Bar.canShowControl(label) else { throw Problem("field") }
         let control = ClickGuard.Control(element: item, role: role, label: label)
         if let expected, expected != control { throw Problem("stale") }
