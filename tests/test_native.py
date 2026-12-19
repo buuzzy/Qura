@@ -651,6 +651,11 @@ class DesktopTests(unittest.TestCase):
                          dict(reason='task_ended', status='ended'))
         self.assertIsNone(self.e.page_task)
 
+    def test_first_step_without_goal_gets_host_goal(self):
+        first, = self.step('open', action='open_app', app='文本编辑')
+        self.assertEqual(first['type'], 'native')
+        self.assertEqual(first['step'], {'index': 1, 'key': 'start', 'goal': '打开应用 文本编辑'})
+
     def test_host_owned_protocol_without_keys(self):
         first, = self.step('open', action='open_app', app='文本编辑', goal='打开文本编辑并新建文稿')
         self.assertEqual((first['type'], first['step']), ('native', {'index': 1, 'key': 'start', 'goal': '打开文本编辑并新建文稿'}))

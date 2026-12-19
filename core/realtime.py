@@ -53,7 +53,7 @@ DESKTOP_STEP_PROMPT = '''
 
 TASK_PROMPT = '''
 本次共享整个主屏。用户问“在哪”“怎么做”时只讲解，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。只有收到新的明确操作要求才能执行；此前的标记不是授权，必须重新核对目标。明确目标应用的操作优先用 desktop_step，由本机发现并按需授权，不要求用户先选应用。如果用户明确指向当前窗口或当前唯一可见目标，首步使用 bind_current，不传 app，不需要猜应用名。目标有歧义再询问。单一窗口管理命令用 app_action。不要用鼠标点击程序坞或被遮挡的窗口；后台模式只用已绑定的原生控件。
-desktop_step 每次只调用一次、只做一步。本任务的第一条 desktop_step 必须带 goal（40字内简述用户要求）；之后继续同一任务时不再传 goal，也不要传 key、control、expect 或 then。每一步都会返回最新画面和状态，先看新画面再决定下一步。
+desktop_step 每次只调用一次、只做一步。无需传 goal、key、control、expect 或 then；本机自动记录任务目标。每一步都会返回最新画面和状态，先看新画面再决定下一步。任务结束时用 action=finish。
 open_app 未运行则启动、已运行则切到前台；switch_app 仅切换（应用未运行会返回不可用，此时改用 open_app）；restore_window 恢复最小化窗口；这些步骤传 app（应用名，不传路径）。当前窗口用 bind_current（不传 app）；同一应用新弹出的面板或对话框也可用 bind_current 重新绑定。指定窗口标题用 select_window（app 和 window）。菜单项用 menu，优先写完整路径如“文件>新建”；只写末级名称时本机在各菜单内唯一匹配。常用按键用 press_keys，keys 取 enter、tab、escape、backspace、up、down、left、right、cmd+a、cmd+c、cmd+v、cmd+x、cmd+z、cmd+s、cmd+shift+z。
 点击、双击、右键、悬停、滚动、拖动都用 target 描述唯一的可见目标（拖动的终点填 destination），不传坐标或控件编号；本机先查辅助功能控件，找不到再用定位模型找坐标并执行。输入用 type_text（target 描述空框，text 为用户明确给出的非敏感单行文字，最多120字，不按回车），搜索用 search。target 不含正文，goal 不复述正文。禁止输入命令、地址、凭据、代发或提交。
 鼠标动作只对刚核对的前台窗口；不传 app。浏览器后退、前进用 go_back、go_forward，传当前绑定应用名 app（bind_current 后传“当前”）。
@@ -61,7 +61,7 @@ posted 不等于成功，observation=focused/entered/navigated/changed 只代表
 
 
 PLAN_PROMPT = '''
-桌面操作每轮只调用一次 desktop_step，只做一步。本任务第一条必须带 goal（40字以内）；之后不再传 goal。不要传 key、control、expect 或 then。
+桌面操作每轮只调用一次 desktop_step，只做一步。不要传 goal、key、control、expect 或 then。
 打开/切换应用传 app 和 open_app、switch_app、restore_window；当前窗口用 bind_current；菜单用 menu（如 文件>新建）；按键用 press_keys（enter、tab、escape、backspace、cmd+a、cmd+c、cmd+v、cmd+z 等）。鼠标动作用 target 描述唯一可见目标（拖动加 destination），不传坐标或编号；输入用 type_text（target + text，不按回车）。后台或指定窗口用 bind_background、select_window。
 posted 不等于成功，结合最新画面复核；status=unavailable 且 observation=failed 表示本步未执行，可换方法继续；status=ended 表示任务已结束，不要重试。完成或无法继续用 action=finish。'''
 
@@ -86,8 +86,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                       'description': '在框选的本地页面执行一步，或结束任务。',
                       'parameters': {'type': obj, 'properties': step, 'required': ['action', 'key']}})
     if desktop:
-        step = {'goal': {'type': string, 'description': '仅本任务第一条 desktop_step 必填：40字以内的用户目标；后续步骤不要传。'},
-                'action': {'type': string, 'enum': [*GESTURES, 'finish', *FOCUS_ACTIONS, *FIELD_ACTIONS, *NAV_ACTIONS,
+        step = {'action': {'type': string, 'enum': [*GESTURES, 'finish', *FOCUS_ACTIONS, *FIELD_ACTIONS, *NAV_ACTIONS,
                                                     'menu', 'press_keys', 'resume']},
                 'target': target, 'destination': destination,
                 'app': {'type': string, 'description': 'open_app、switch_app、restore_window、select_window、bind_background、go_back、go_forward 时必填应用名；bind_current 不用。'},

@@ -67,6 +67,29 @@ def valid_keys(value):
     return isinstance(value, str) and value in KEY_COMBOS
 
 
+ACTION_GOALS = {
+    'open_app': '打开应用', 'switch_app': '切换应用', 'restore_window': '恢复窗口',
+    'select_window': '选择窗口', 'bind_current': '操作当前窗口', 'bind_background': '后台操作窗口',
+    'click': '点击', 'double_click': '双击', 'right_click': '右键', 'hover': '悬停',
+    'scroll_up': '向上滚动', 'scroll_down': '向下滚动', 'drag': '拖动',
+    'type_text': '填写文字', 'search': '搜索', 'menu': '菜单操作', 'press_keys': '按键',
+    'go_back': '后退', 'go_forward': '前进',
+}
+
+
+def host_goal(args):
+    """A short task label owned by the host; the planner never has to supply one."""
+    action = args.get('action') if isinstance(args.get('action'), str) else ''
+    label = ACTION_GOALS.get(action, '桌面操作')
+    for field in ('app', 'target', 'menu', 'keys', 'window'):
+        value = args.get(field)
+        if isinstance(value, str) and value.strip():
+            text = ''.join(ch for ch in ' '.join(value.split()) if ch.isprintable())[:24]
+            if text and not SENSITIVE.search(normalized(text)):
+                return (label + ' ' + text)[:40]
+    return label
+
+
 def valid_menu(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 120 or not value.isprintable() or value != value.strip():
         return False
@@ -361,13 +384,17 @@ class Engine:
                 if not self.pending and isinstance(args.get('goal'), str):
                     return self.abandon(notify=False) + self.step(call, args)
                 return self.reject(call, 'step', why='restart', keep=True)
-            try:
-                goal = target_text(args.get('goal'))
-            except ValueError:
-                return self.reject(call, 'bad_target', why='goal')
-            if len(goal) > 40 or SENSITIVE.search(normalized(goal)):
-                return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target',
-                                   why='goal_text')
+            raw_goal = args.get('goal')
+            if isinstance(raw_goal, str) and raw_goal.strip():
+                try:
+                    goal = target_text(raw_goal)
+                except ValueError:
+                    return self.reject(call, 'bad_target', why='goal')
+                if len(goal) > 40 or SENSITIVE.search(normalized(goal)):
+                    return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target',
+                                       why='goal_text')
+            else:
+                goal = host_goal(args)
             task = PageTask(goal, limit=DESKTOP_STEPS if desktop else MAX_STEPS)
             key = 'start'
             if isinstance(self.codec, ChatCodec):
@@ -430,7 +457,7 @@ class Engine:
             except ValueError:
                 return self.reject(call, 'step', why='plan')
             fields.add('then')
-        if first:
+        if first and 'goal' in args:
             fields.add('goal')
         if action == 'drag':
             fields.add('destination')
