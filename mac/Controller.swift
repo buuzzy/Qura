@@ -32,6 +32,11 @@ import AppKit
     private var chatHTTP: Task<Void, Never>?
     private var chatActions = false
     private var chatPending = false
+    // Opt-in local test driver (QURA_AUTOMATION=1): starts a desktop session
+    // and accepts typed requests on stdin so an end-to-end run can be repeated
+    // without a person speaking into the microphone.
+    private let automation = ProcessInfo.processInfo.environment["QURA_AUTOMATION"] == "1"
+    private var autoBuffer = ""
     // Untagged live responses can arrive after cancellation. After a manual
     // takeover this connection may answer, but cannot start a new action.
     private var userInControl = false
@@ -152,7 +157,51 @@ import AppKit
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(pauseForPrivacy(_:)),
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        if automation {
+            consented = prefs
+            listenAutomation()
+        }
         reloadCore()
+    }
+    private func listenAutomation() {
+        FileHandle.standardInput.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil; return }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor in self?.receiveAutomation(text) }
+        }
+        Trace.log("auto.ready", [:])
+    }
+    private func receiveAutomation(_ chunk: String) {
+        autoBuffer += chunk
+        while let cut = autoBuffer.firstIndex(of: "\n") {
+            let line = String(autoBuffer[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            autoBuffer = String(autoBuffer[autoBuffer.index(after: cut)...])
+            handleAutomation(line)
+        }
+    }
+    private func handleAutomation(_ line: String) {
+        guard !line.isEmpty else { return }
+        Trace.log("auto.command", ["text": String(line.prefix(120))])
+        if line.hasPrefix("say ") {
+            automationSay(String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines))
+        } else if line == "cancel" {
+            cancel()
+        } else if line == "stop" {
+            stopSharing()
+        } else if line == "quit" {
+            NSApp.terminate(nil)
+        }
+    }
+    private func automationSay(_ text: String) {
+        guard phase == .live, chat == nil, prefs.liveProtocol.acceptsText else {
+            Trace.log("auto.say", ["ok": false, "why": "notReady"]); return
+        }
+        guard !text.isEmpty, text.unicodeScalars.count <= 240, !text.unicodeScalars.contains(where: {
+            [.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }) else { Trace.log("auto.say", ["ok": false, "why": "text"]); return }
+        Trace.log("auto.say", ["ok": true, "text": text])
+        send(["type": "text", "text": text])
     }
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -513,7 +562,15 @@ import AppKit
         if type == "ready" {
             guard !ready, packet["version"] as? Int == 1 else { coreFailed("protocol"); return }
             launchWatch?.cancel(); launchWatch = nil
-            ready = true; send(groundingPacket); restore(); return
+            ready = true; send(groundingPacket); restore()
+            if automation {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, self.phase == .idle else { return }
+                    Trace.log("auto.start", [:])
+                    self.toggleLive()
+                }
+            }
+            return
         }
         if type == "fault" && packet["epoch"] == nil { coreFailed("protocol"); return }
         guard ready, let packetEpoch = packet["epoch"] as? Int else { return }

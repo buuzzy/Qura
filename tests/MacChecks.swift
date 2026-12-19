@@ -312,6 +312,8 @@ private struct CheckFailure: Error {
         try check(KeyCommand.combo("cmd+c") != nil && KeyCommand.combo("enter") != nil, "key whitelist")
         try check(KeyCommand.combo("cmd+q") == nil && KeyCommand.combo("cmd+space") == nil && KeyCommand.combo("") == nil, "key deny")
         try check(KeyCommand.combo("cmd+c")?.flags.contains(.maskCommand) == true, "key flags")
+        try check(KeyCommand.combo("cmd+n")?.flags == .maskCommand && KeyCommand.combo("cmd+shift+a")?.flags.contains(.maskShift) == true, "key letters")
+        try check(KeyCommand.combo("cmd+q") == nil && KeyCommand.combo("cmd+shift+q") == nil, "key letters deny quit")
         let shape: Packet = ["id": "box", "kind": "rect", "points": [0, 0, 400, 250]]
         let scene = try Artwork().applying([shape])
         try check(scene.shapes.count == 1, "add one object")

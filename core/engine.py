@@ -64,7 +64,10 @@ def plain_input(value):
 
 
 def valid_keys(value):
-    return isinstance(value, str) and value in KEY_COMBOS
+    if not isinstance(value, str):
+        return False
+    # cmd+q (quit) and cmd+shift+q (log out) stay unavailable to the planner.
+    return value in KEY_COMBOS or re.fullmatch(r'cmd\+(?:[a-pr-z]|shift\+[a-pr-z])', value) is not None
 
 
 ACTION_GOALS = {
@@ -422,7 +425,9 @@ class Engine:
         entry = desktop and action in FIELD_ACTIONS
         # The bound app is fixed by native actions; a stray app on other steps
         # is redundant metadata, never a reason to end the task.
-        if desktop and not first and not focus and not nav and 'app' in args:
+        if desktop and not focus and not nav and 'app' in args:
+            # Gestures and field writes act on the bound window; a stray app
+            # name is redundant metadata, never a reason to end the task.
             args = {k: v for k, v in args.items() if k != 'app'}
         if first and focus and action != 'select_window' and isinstance(args.get('target'), str):
             extra = args['target'].strip().casefold()
@@ -465,12 +470,10 @@ class Engine:
             fields.add('text')
         if action == 'select_window':
             fields.add('window')
-        if ((desktop and first and not focus) or not (native or entry or action in GESTURES) or
+        if (not (native or entry or action in GESTURES) or
                 set(args) != fields or len(task.calls) >= task.limit):
             if len(task.calls) >= task.limit:
                 why = 'steps'
-            elif desktop and first and not focus:
-                why = 'first_native'
             elif not (native or entry or action in GESTURES):
                 why = 'action'
             else:

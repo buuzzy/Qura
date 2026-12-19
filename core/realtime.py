@@ -54,7 +54,7 @@ DESKTOP_STEP_PROMPT = '''
 TASK_PROMPT = '''
 本次共享整个主屏。用户问“在哪”“怎么做”时只讲解，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。只有收到新的明确操作要求才能执行；此前的标记不是授权，必须重新核对目标。明确目标应用的操作优先用 desktop_step，由本机发现并按需授权，不要求用户先选应用。如果用户明确指向当前窗口或当前唯一可见目标，首步使用 bind_current，不传 app，不需要猜应用名。目标有歧义再询问。单一窗口管理命令用 app_action。不要用鼠标点击程序坞或被遮挡的窗口；后台模式只用已绑定的原生控件。
 desktop_step 每次只调用一次、只做一步。无需传 goal、key、control、expect 或 then；本机自动记录任务目标。每一步都会返回最新画面和状态，先看新画面再决定下一步。任务结束时用 action=finish。
-open_app 未运行则启动、已运行则切到前台；switch_app 仅切换（应用未运行会返回不可用，此时改用 open_app）；restore_window 恢复最小化窗口；这些步骤传 app（应用名，不传路径）。当前窗口用 bind_current（不传 app）；同一应用新弹出的面板或对话框也可用 bind_current 重新绑定。指定窗口标题用 select_window（app 和 window）。菜单项用 menu，优先写完整路径如“文件>新建”；只写末级名称时本机在各菜单内唯一匹配。常用按键用 press_keys，keys 取 enter、tab、escape、backspace、up、down、left、right、cmd+a、cmd+c、cmd+v、cmd+x、cmd+z、cmd+s、cmd+shift+z。
+open_app 未运行则启动、已运行则切到前台；switch_app 仅切换（应用未运行会返回不可用，此时改用 open_app）；restore_window 恢复最小化窗口；这些步骤传 app（应用名，不传路径）。当前窗口用 bind_current（不传 app）；同一应用新弹出的面板或对话框也可用 bind_current 重新绑定。指定窗口标题用 select_window（app 和 window）。菜单项用 menu，优先写完整路径如“文件>新建”；只写末级名称时本机在各菜单内唯一匹配。常用按键用 press_keys，keys 取 enter、tab、escape、backspace、up、down、left、right，或 cmd+字母（如 cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+z、cmd+s）与 cmd+shift+字母。
 点击、双击、右键、悬停、滚动、拖动都用 target 描述唯一的可见目标（拖动的终点填 destination），不传坐标或控件编号；本机先查辅助功能控件，找不到再用定位模型找坐标并执行。输入用 type_text（target 描述空框，text 为用户明确给出的非敏感单行文字，最多120字，不按回车），搜索用 search。target 不含正文，goal 不复述正文。禁止输入命令、地址、凭据、代发或提交。
 鼠标动作只对刚核对的前台窗口；不传 app。浏览器后退、前进用 go_back、go_forward，传当前绑定应用名 app（bind_current 后传“当前”）。
 posted 不等于成功，observation=focused/entered/navigated/changed 只代表本机观察到的状态，必须看新画面确认。observation=failed 或 status=unavailable 表示这一步没有发出（例如菜单找不到、应用未运行），任务仍有效，换一种方式继续，不要原样重复。status=ended 表示任务已结束，不要重试，直接告知用户或等待新指令。任务完成或确实无法继续时用 action=finish（不传其他参数）明确结束。用户取消或改变目标时先用 cancel_target 再开新任务。用户插话时任务会暂停；只有用户明确要求继续时才用 action=resume（不传其他参数），等待本机重新核对，绝不重放已完成操作。''' + studio.PROMPT
@@ -93,7 +93,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                 'window': {'type': string, 'description': '仅 select_window：用户指定的唯一标题片段，2至64字。'},
                 'text': {'type': string, 'description': '仅 type_text/search：非敏感单行原文，1至120字，另传 target 描述空框。'},
                 'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建，最多4段；优先写完整路径，单段时在各菜单内唯一匹配。'},
-                'keys': {'type': string, 'description': '仅 press_keys：白名单按键或组合键，如 enter、tab、escape、cmd+c、cmd+v。'}}
+                'keys': {'type': string, 'description': '仅 press_keys：按键或组合键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w 等 cmd+字母、cmd+shift+字母。'}}
         calls.append({'name': 'desktop_step',
                       'description': '每次只做一步：用本机系统指令或辅助功能执行，未命中时由定位模型找坐标；完成用 finish。',
                       'parameters': {'type': obj, 'properties': step, 'required': ['action']}})
@@ -206,6 +206,12 @@ class Codec:
         # A Gemini response that called a tool may still stream the tail of its
         # own audio/transcript afterwards; that tail is not a spoken answer.
         self.tool_cycle = False
+        # A function response sent before the calling turn has closed can be
+        # ignored by Gemini, leaving the task waiting forever. Hold it until the
+        # turn's turnComplete boundary, then release it once.
+        self.turn_open = False
+        self.turn_calls: set[str] = set()
+        self.held_tool: list[dict] = []
         # A dict doubles as a bounded insertion-ordered set of retired turn IDs.
         self.old_responses: dict[str, None] = {}
         self.commits: dict[str, None] = {}
@@ -286,6 +292,9 @@ class Codec:
         """Drop output, never microphone input, even if a follow-up was sent."""
         self.transcript = ''
         self.need_continue = False
+        self.held_tool = []
+        self.turn_open = False
+        self.turn_calls = set()
         if self.gemini:
             # Untagged Gemini output can be fenced until the next VAD start
             # only on sessions which actually supply voice activity events.
@@ -305,6 +314,9 @@ class Codec:
         if self.gemini:
             self.turn += 1
             self.await_new_speech = self.waiting_for_turn = self.in_turn = False
+            self.turn_open = False
+            self.turn_calls = set()
+            self.held_tool = []
             self.transcript = ''
             return [wire({'realtimeInput': {'text': text}})]
         # DashScope conversation.item.create is for tool results, not text chat.
@@ -324,11 +336,16 @@ class Codec:
         if self.gemini:
             reply = {'id': call_id, 'name': name, 'response': result,
                      'scheduling': 'WHEN_IDLE' if resume else 'SILENT'}
+            packet = wire({'toolResponse': {'functionResponses': [reply]}})
+            held = resume and self.turn_open and call_id in self.turn_calls
             _diag('core.tool_result', name=name, status=status, resume=resume,
                   scheduling=reply['scheduling'], next_key='next_key' in result,
                   observation=result.get('observation', ''), controls=len(result.get('controls') or []),
-                  keys=sorted(result.keys()))
-            return [wire({'toolResponse': {'functionResponses': [reply]}})]
+                  keys=sorted(result.keys()), held=held)
+            if held:
+                self.held_tool.append(packet)
+                return []
+            return [packet]
         out = [wire({'type': 'conversation.item.create', 'item': {
             'type': 'function_call_output', 'call_id': call_id,
             'output': json.dumps(result, ensure_ascii=False)}})]
@@ -375,9 +392,18 @@ class Codec:
             self.decision_output = False
             if tools:
                 self.tool_cycle = True
+                self.turn_open = True
+                self.turn_calls = {m['id'] for m in out if m['type'] == 'tool' and isinstance(m.get('id'), str)}
         elif any(m['type'] in ('audio', 'caption') for m in out) and not self.tool_cycle:
             self.decision_output = True
         return out
+
+    def _release_tool(self) -> list[dict]:
+        held, self.held_tool = self.held_tool, []
+        if not held:
+            return []
+        _diag('core.tool_release', rows=len(held))
+        return held
 
     def _google(self, data: dict) -> list[dict]:
         out = []
@@ -423,8 +449,10 @@ class Codec:
                 self.await_new_speech = False
             self.speaking = self.voice_events = True
             self.in_turn = False
+            self.turn_open = False
+            self.turn_calls = set()
             self.transcript = ''
-            return out + [event('interrupt')]
+            return out + self._release_tool() + [event('interrupt')]
         if activity == 'ACTIVITY_END':
             self.speaking = self.waiting_for_turn = False
         complete = content.get('turnComplete') is True
@@ -433,15 +461,21 @@ class Codec:
         if content.get('interrupted') is True:
             self.transcript = ''
             self.in_turn = False
+            if finished:
+                self.turn_open = False
+                self.turn_calls = set()
             self.waiting_for_turn = not finished
             if finished and not self.voice_events:
                 self.turn += 1
-            return out + [event('interrupt')]
+            return out + (self._release_tool() if finished else []) + [event('interrupt')]
         if self.speaking or self.waiting_for_turn or self.await_new_speech:
             if finished:
                 self.waiting_for_turn = self.in_turn = False
+                self.turn_open = False
+                self.turn_calls = set()
                 if not self.voice_events:
                     self.turn += 1
+                out += self._release_tool()
             return out
         parts = (content.get('modelTurn') or {}).get('parts', [])
         for part in parts:
@@ -463,6 +497,10 @@ class Codec:
             self.tool_cycle = False
             self.transcript = ''
             self.in_turn = content.get('interactionStatus') == 'IN_PROGRESS'
+            if finished:
+                self.turn_open = False
+                self.turn_calls = set()
+                out += self._release_tool()
             if not self.voice_events and not self.in_turn:
                 self.turn += 1
         elif calls or parts or content.get('outputTranscription'):

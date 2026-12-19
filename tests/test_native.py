@@ -27,7 +27,16 @@ class DesktopTests(unittest.TestCase):
         event = dict(type='finish', id=job['id'], status='posted', observation=obs,
                      frame=self.jpeg, nextKey=key)
         event.update(extra)
-        return self.e.handle(event)
+        out = self.e.handle(event)
+        # Gemini closes the calling turn after the tool call; the held tool
+        # response is released on that boundary like in a live session. Treat
+        # the synthetic closing as a voice session so the same user turn lasts.
+        codec = self.e.codec
+        if codec is not None and hasattr(codec, 'voice_events'):
+            saved, codec.voice_events = codec.voice_events, True
+            out += self.e.remote({'serverContent': {'turnComplete': True}})
+            codec.voice_events = saved
+        return out
 
     def points(self, job):
         body = dict(choices=[dict(finish_reason='stop', message=dict(content='{"x":500,"y":250}'))])
@@ -506,8 +515,8 @@ class DesktopTests(unittest.TestCase):
         switch, = self.step('c', action='switch_app', app='Safari', key='23456789')
         self.assertEqual(switch['step']['index'], 3)
         self.feedback(switch, 'deadbeef')
-        done, _ = self.step('d', action='finish', key='deadbeef')
-        self.assertTrue(done['completed'])
+        done = self.step('d', action='finish', key='deadbeef')
+        self.assertEqual(done[0]['type'], 'page_end')
         self.assertIsNone(self.e.page_task)
 
     def test_plain_mode_never_exposes_desktop_tools(self):
@@ -539,10 +548,17 @@ class DesktopTests(unittest.TestCase):
     def test_invalid_start(self):
         for args in [dict(self.start, app='/Applications/X.app'), dict(self.start, goal='发送消息'),
                      dict(self.start, action='close_window'), dict(self.start, target='七'),
-                     dict(action='click', key='start', goal='看计算器', target='数字七')]:
+                     dict(action='close_window', key='start', goal='看计算器', target='数字七')]:
             self.setUp()
             self.step(**args)
             self.assertIsNone(self.e.pending)
+            self.assertIsNone(self.e.page_task)
+
+    def test_first_step_may_be_a_gesture_on_current_window(self):
+        capture, = self.step(action='click', target='新建文稿按钮')
+        self.assertEqual((capture['type'], capture['step']['index']), ('capture', 1))
+        self.assertEqual(self.e.page_task.goal, '点击 新建文稿按钮')
+        self.assertIsNotNone(self.e.pending)
 
     def test_followup_field_ignores_stray_app(self):
         self.feedback(self.step()[0])
@@ -606,6 +622,20 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(len(keys), 1)
         self.assertEqual(keys[0]['action'], 'press_keys')
         self.assertEqual(self.e.page_task.key, None)
+
+    def test_tool_response_waits_for_calling_turn_to_close(self):
+        self.e.remote({'serverContent': {'modelTurn': {'parts': [
+            {'inlineData': {'mimeType': 'audio/pcm', 'data': 'AA=='}}]}}})
+        first, = self.step()
+        self.e.remote({'serverContent': {'modelTurn': {'parts': [{'text': '编辑。'}]}}})
+        done = self.e.handle(dict(type='finish', id=first['id'], status='posted', observation='focused',
+                                  frame=self.jpeg, nextKey='0123abcd'))
+        self.assertFalse(any('toolResponse' in str(m.get('payload', {})) for m in done))
+        released = self.e.remote({'serverContent': {'turnComplete': True}, 'usageMetadata': {}})
+        replies = [m['payload']['toolResponse']['functionResponses'][0] for m in released if m['type'] == 'wire']
+        self.assertEqual(len(replies), 1)
+        self.assertEqual((replies[0]['id'], replies[0]['response']['status']), ('a', 'posted'))
+        self.assertEqual(replies[0]['scheduling'], 'WHEN_IDLE')
 
     def test_trailing_transcript_after_tool_call_does_not_end_task(self):
         # Gemini streams the tail of its own spoken reply after a toolCall in
@@ -889,6 +919,10 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(result['executable'])
         self.assertFalse(result['click'])
         receipt = self.e.handle(dict(type='finish', id=job['id'], status='preview_only'))
+        codec = self.e.codec
+        saved, codec.voice_events = codec.voice_events, True
+        receipt += self.e.remote({'serverContent': {'turnComplete': True}})
+        codec.voice_events = saved
         self.assertIn('preview_only', str(receipt))
         self.assertNotIn('next_key', str(receipt))
         self.assertFalse(self.feedback(job, obs='changed'))
@@ -1346,7 +1380,12 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(job['type'], 'native')
             self.assertNotIn('requests', job)
             self.assertFalse(self.e.handle(dict(type='answers', id=job['id'], entries=[])))
-            reply, = self.e.handle(dict(type='finish', id=job['id'], status='posted'))
+            out = self.e.handle(dict(type='finish', id=job['id'], status='posted'))
+            codec = self.e.codec
+            saved, codec.voice_events = codec.voice_events, True
+            out += self.e.remote({'serverContent': {'turnComplete': True}})
+            codec.voice_events = saved
+            reply = [m for m in out if m['type'] == 'wire'][-1]
             self.assertEqual(reply['payload']['toolResponse']['functionResponses'][0]['response']['status'], 'posted')
 
     def test_invalid(self):

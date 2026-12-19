@@ -217,6 +217,10 @@ class Sessions(unittest.TestCase):
             'model': HOLO[0], 'body': reply('{"x":500,"y":200}'), 'ms': 431}]))
         self.assertEqual(result[0]['rows'][0]['y'], 200)
         out = self.e.handle(dict(type='finish', id=job['id'], status='preview_only'))
+        codec = self.e.codec
+        saved, codec.voice_events = codec.voice_events, True
+        out += self.remote({'serverContent': {'turnComplete': True}})
+        codec.voice_events = saved
         ff = out[0]['payload']['toolResponse']['functionResponses'][0]
         self.assertEqual((ff['id'], ff['response']['status']), ('c0', 'preview_only'))
         self.assertEqual(self.e.handle(dict(type='finish', id=job['id'], status='posted')), [])

@@ -114,8 +114,24 @@ import CoreGraphics
         case "cmd+z": return Combo(code: 6, flags: .maskCommand)
         case "cmd+s": return Combo(code: 1, flags: .maskCommand)
         case "cmd+shift+z": return Combo(code: 6, flags: [.maskCommand, .maskShift])
-        default: return nil
+        default: break
         }
+        // cmd+<letter> / cmd+shift+<letter> cover the everyday menu shortcuts
+        // (cmd+n new, cmd+w close, cmd+t, cmd+f, …) without app-specific rules.
+        // cmd+q (quit) stays unavailable to the planner.
+        let parts = raw.lowercased().split(separator: "+").map(String.init)
+        let letters: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34,
+            "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
+        ]
+        if parts.count == 2, parts[0] == "cmd", let code = letters[parts[1]] {
+            return Combo(code: code, flags: .maskCommand)
+        }
+        if parts.count == 3, parts[0] == "cmd", parts[1] == "shift", let code = letters[parts[2]] {
+            return Combo(code: code, flags: [.maskCommand, .maskShift])
+        }
+        return nil
     }
     let combo: Combo
     let focus: FocusedWindow

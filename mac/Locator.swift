@@ -289,15 +289,20 @@ struct PointerPlan {
         do { try checkUserInput() } catch { return false }
         do {
             guard job?.activating != true, let binding else { return true }
-            let latest = try binding.latestSurface()
-            if latest != binding.surface {
+            var latest: Surface?
+            do { latest = try binding.latestSurface() }
+            catch { latest = nil }
+            if latest == nil || latest != binding.surface {
+                // A menu item or shortcut can open a new document, dialog or
+                // sheet of the same app: follow that new frontmost window
+                // instead of treating the switch as the user taking over.
                 if let fresh = adoptFreshSurface(binding) {
                     self.binding = fresh
                     controlsForNextStep = nil
                     needsGeometryRefresh = true
                     return true
                 }
-                guard job == nil || job?.awaitingFeedback == true,
+                guard let latest, job == nil || job?.awaitingFeedback == true,
                       scope.allowsTask(binding.entry), pageRun?.previous != nil else { throw Problem("focus") }
                 self.binding = try binding.updatingGeometry(to: latest)
                 controlsForNextStep = nil
@@ -519,11 +524,19 @@ struct PointerPlan {
         do { try binding.validate() }
         catch {
             guard !binding.background, let front = NSWorkspace.shared.frontmostApplication,
-                  binding.entry.matches(front),
-                  let fresh = try? DesktopFocus(entry: binding.entry, display: map),
-                  (try? fresh.validate()) != nil else { throw error }
-            self.binding = fresh
-            controlsForNextStep = nil
+                  binding.entry.matches(front) else { throw error }
+            // New windows of the bound app take a few frames to appear in both
+            // AX and CGWindowList; wait briefly before giving up on the step.
+            for attempt in 0..<8 {
+                if let fresh = try? DesktopFocus(entry: binding.entry, display: map),
+                   (try? fresh.validate()) != nil {
+                    self.binding = fresh
+                    controlsForNextStep = nil
+                    return
+                }
+                if attempt < 7 { Thread.sleep(forTimeInterval: 0.09) }
+            }
+            throw error
         }
     }
     private func reviewApp(_ current: Job, entry: AppScope.Entry, text: String, until: TimeInterval,
@@ -889,7 +902,7 @@ struct PointerPlan {
                     } else {
                         let expected = try self.scope.resolve(name)
                         let front = try await DesktopFocus.wait(for: expected, on: source.map,
-                                                               until: min(until, now() + 5), choice: current.choice)
+                                                               until: min(until, now() + 10), choice: current.choice)
                         try self.check(current)
                         self.binding = front
                     }
@@ -941,6 +954,20 @@ struct PointerPlan {
         do {
             plan = try PointerPlan(packet, prefs: prefs, probe: manual, livePage: sharing.map { $0.page != nil }, visual: visual, chat: chat)
             guard !revoked.contains(call: plan.call, response: plan.response) else { throw Problem("cancelled") }
+            // A spoken task may start directly with a gesture or field write on
+            // the window the user is looking at: bind that frontmost window the
+            // same way bind_current does, then run the gesture under the task.
+            let autoBind = plan.execute && plan.call != nil && plan.step?.index == 1 && sharing?.page == nil
+            if autoBind, let sharing, let step = plan.step, let call = plan.call {
+                guard pageRun == nil else { throw Problem("step") }
+                let front = try FocusedWindow()
+                let entry = try scope.candidate("当前")
+                self.binding = try DesktopFocus(entry: entry, display: sharing.map, current: front)
+                scope.grant(entry, remember: false)
+                scope.approveTask(entry)
+                pageRun = PageRun(goal: step.goal, call: call, response: plan.response, time: now(), desktop: true)
+                Trace.log("task.auto", ["action": plan.action.rawValue, "app": "当前", "step": step.index])
+            }
             if let sharing, sharing.page == nil, plan.execute {
                 if let binding, binding.background {
                     guard plan.step != nil, plan.controlRef != nil, plan.action == .click || plan.action.isField,
@@ -950,16 +977,18 @@ struct PointerPlan {
                           scope.entries.contains(where: { $0.matches(app) }) else { throw Problem("appScope") }
                 }
                 if let step = plan.step {
-                    guard step.index > 1, let binding else { throw Problem("step") }
-                    try syncBinding(sharing.map)
-                    try binding.validate()
+                    guard step.index > 1 || autoBind, let binding else { throw Problem("step") }
+                    if step.index > 1 {
+                        try syncBinding(sharing.map)
+                        try binding.validate()
+                    }
                 }
             }
             if let step = plan.step, step.index > 1 {
                 guard let call = plan.call, var run = pageRun,
                       run.consume(step, call: call, response: plan.response, time: now(), batchRoot: packet["batchRoot"] as? String) else { throw Problem("step") }
                 pageRun = run
-            } else if pageRun != nil { throw Problem("step") }
+            } else if pageRun != nil, !autoBind { throw Problem("step") }
             if let call = plan.call { try budget.claim(call) }
             try sharing?.validate()
         } catch {
@@ -1288,7 +1317,7 @@ struct PointerPlan {
             detail = "任务：\(step.goal)\n首步：\(plan.action.title) · \(plan.description)\n仅限框内 · 共至多 8 步 / 90 秒"
         } else {
             if let binding, scope.allowsTask(binding.entry),
-               let step = plan.step, step.index == pageRun?.index, step.index > 1,
+               let step = plan.step, step.index == pageRun?.index, step.index > 0,
                actual.count == 1, let control = actual.first,
                AppScope.taskGesture(plan.action, role: control.role, label: control.label,
                                     target: plan.target, native: current.nativeHit != nil) {
@@ -1322,9 +1351,9 @@ struct PointerPlan {
               let reference = current.frame, let source = current.source else { return }
         current.reviewing = false
         guard now() < review.deadline else { fail(current, "reviewExpired", status: "timeout"); return }
-        if let step = plan.step, step.index == 1 {
-            // Only the native review callback above can reach this first step.
-            guard pageRun == nil, source.page != nil, let call = plan.call else { fail(current, "step"); return }
+        if let step = plan.step, step.index == 1, source.page != nil {
+            // Only the native review callback above can reach a page's first step.
+            guard pageRun == nil, let call = plan.call else { fail(current, "step"); return }
             pageRun = PageRun(goal: step.goal, call: call, response: plan.response, time: now())
         }
         guard (plan.step == nil && source.page == nil && pageRun == nil) ||
