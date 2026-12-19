@@ -1,0 +1,119 @@
+import AppKit
+import ApplicationServices
+
+/// A compact, local reading of the bound window's accessibility tree: visible
+/// static text, buttons/links and their pressed, selected or disabled state.
+///
+/// This is generic observation context for the planner (any app or web page),
+/// so a dense status line or a list of controls can be read exactly instead of
+/// relying on OCR of a screenshot alone. Nothing here knows about any specific
+/// application or game; it only reports what the platform exposes.
+@MainActor enum AXDigest {
+    private static let controlRoles: Set<String> = [
+        "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
+        "AXMenuItem", "AXMenuButton", "AXDisclosureTriangle", "AXTab",
+    ]
+    private static let textRoles: Set<String> = ["AXStaticText", "AXHeading"]
+    private static let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
+
+    static func text(for binding: DesktopFocus, limit: Int = 2600) -> String {
+        var lines: [String] = []
+        var total = 0
+        var queue: [AXUIElement] = [binding.focus.window]
+        var depths: [Int] = [0]
+        var head = 0
+        var visited = 0
+        while head < queue.count, visited < 650, total < limit {
+            let node = queue[head]
+            let depth = depths[head]
+            head += 1
+            visited += 1
+            if depth > 26 { continue }
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            guard let role = Access.read(node, "AXRole") as? String else { continue }
+            if role == "AXSecureTextField" || Access.read(node, "AXProtectedContent") as? Bool == true { continue }
+            if let line = describe(node, role: role) {
+                if lines.last != line, line.count + total + 1 <= limit {
+                    lines.append(line)
+                    total += line.count + 1
+                }
+            }
+            if fieldRoles.contains(role) || controlRoles.contains(role) { continue }
+            var count: CFIndex = 0
+            guard AXUIElementGetAttributeValueCount(node, "AXChildren" as CFString, &count) == .success,
+                  count > 0 else { continue }
+            let room = 800 - queue.count
+            guard room > 0, count <= 700 else { continue }
+            let take = min(count, room)
+            var raw: CFArray?
+            guard AXUIElementCopyAttributeValues(node, "AXChildren" as CFString, 0, take, &raw) == .success,
+                  let children = raw as? [AXUIElement], !children.isEmpty else { continue }
+            for child in children {
+                queue.append(child)
+                depths.append(depth + 1)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func clean(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        var text = raw.replacingOccurrences(of: "\u{FFFC}", with: " ")
+        text = text.replacingOccurrences(of: "\n", with: " ")
+        text = text.replacingOccurrences(of: "\t", with: " ")
+        while text.contains("  ") { text = text.replacingOccurrences(of: "  ", with: " ") }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func clip(_ value: String, _ limit: Int) -> String {
+        value.count <= limit ? value : String(value.prefix(limit)) + "…"
+    }
+
+    private static func state(_ node: AXUIElement) -> String {
+        var flags: [String] = []
+        if let enabled = Access.read(node, "AXEnabled") as? Bool, !enabled { flags.append("禁用") }
+        if let selected = Access.read(node, "AXSelected") as? Bool, selected { flags.append("已选") }
+        if let value = Access.read(node, "AXValue") as? NSNumber, value.intValue != 0 { flags.append("已选") }
+        if let value = Access.read(node, "AXValue") as? String, ["1", "true", "selected"].contains(value.lowercased()) {
+            if !flags.contains("已选") { flags.append("已选") }
+        }
+        return flags.isEmpty ? "" : "·" + flags.joined(separator: "·")
+    }
+
+    private static func describe(_ node: AXUIElement, role: String) -> String? {
+        if textRoles.contains(role) {
+            let candidates = ["AXValue", "AXTitle", "AXDescription"]
+            for key in candidates {
+                if let raw = Access.read(node, key) as? String, !clean(raw).isEmpty {
+                    return "[文本] " + clip(clean(raw), 260)
+                }
+            }
+            return nil
+        }
+        if controlRoles.contains(role) {
+            let labels = ["AXTitle", "AXDescription", "AXValue"].compactMap { key -> String? in
+                if let raw = Access.read(node, key) as? String {
+                    let value = clean(raw)
+                    return value.isEmpty ? nil : value
+                }
+                return nil
+            }
+            guard let label = labels.first else { return nil }
+            let names: [String: String] = ["AXButton": "按钮", "AXLink": "链接", "AXCheckBox": "勾选",
+                                           "AXRadioButton": "单选", "AXPopUpButton": "下拉",
+                                           "AXMenuItem": "菜单项", "AXMenuButton": "菜单按钮",
+                                           "AXDisclosureTriangle": "折叠", "AXTab": "标签"]
+            return "[\(names[role] ?? role)\(state(node))] " + clip(label, 80)
+        }
+        if fieldRoles.contains(role) {
+            let label = clean(Access.read(node, "AXTitle") as? String) + " " +
+                clean(Access.read(node, "AXDescription") as? String)
+            let value = clean(Access.read(node, "AXValue") as? String)
+            let head = label.trimmingCharacters(in: .whitespaces)
+            if value.isEmpty && head.isEmpty { return nil }
+            let shown = head.isEmpty ? "" : clip(head, 40) + "="
+            return "[输入框] " + shown + clip(value, 160)
+        }
+        return nil
+    }
+}

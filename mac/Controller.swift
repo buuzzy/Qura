@@ -29,6 +29,15 @@ import AppKit
     private var lastInput: TimeInterval = 0
     private var lastFrame: TimeInterval = 0
     private var lastMeter: TimeInterval = 0
+    // Realtime operator: one in-flight action at a time, executed locally by
+    // TaskRunner.act while the live model keeps watching the shared screen.
+    private var liveCall: String?
+    private var thinkCall: String?
+    private var operatorActive = false
+    private var operatorWork: Task<Void, Never>?
+    private var operatorWatch: Task<Void, Never>?
+    private var lastOpTick: TimeInterval = 0
+    private var nudgeStreak = 0
     private var chat: ChatConnection?
     private var chatHTTP: Task<Void, Never>?
     private var chatActions = false
@@ -325,6 +334,144 @@ import AppKit
             }
         } catch { coreFailed("core") }
     }
+    private func resetOperator(cancelled: Bool) {
+        let wasActive = operatorActive || liveCall != nil || thinkCall != nil
+        operatorWork?.cancel(); operatorWork = nil
+        operatorWatch?.cancel(); operatorWatch = nil
+        nudgeStreak = 0
+        liveCall = nil; thinkCall = nil; operatorActive = false
+        source?.stream.minInterval = 1
+        if cancelled && wasActive {
+            Trace.log("task.done", ["id": "", "status": "cancelled", "summary": "已取消"])
+        }
+    }
+    private func touchOperator() {
+        lastOpTick = now()
+        nudgeStreak = 0
+        if operatorWatch == nil, operatorActive { startOperatorWatch() }
+    }
+    /// A realtime model can end its turn with speech alone in the middle of an
+    /// operation. Since the host owns the loop, nudge it to continue with a
+    /// tool call; after repeated silence end the operation as failed.
+    private func startOperatorWatch() {
+        operatorWatch?.cancel()
+        lastOpTick = now()
+        nudgeStreak = 0
+        operatorWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard self.phase == .live, self.operatorActive, self.liveCall == nil,
+                      self.thinkCall == nil else { continue }
+                guard now() - self.lastOpTick >= 4.5 else { continue }
+                self.lastOpTick = now()
+                self.nudgeStreak += 1
+                if self.nudgeStreak > 6 {
+                    Trace.log("op.nudge_limit", ["n": self.nudgeStreak])
+                    self.resetOperator(cancelled: false)
+                    Trace.log("task.done", ["id": "", "status": "failed", "summary": "模型长时间没有继续操作"])
+                    self.message("任务未完成：模型长时间没有继续操作", duration: 5)
+                    return
+                }
+                Trace.log("op.nudge", ["n": self.nudgeStreak])
+                self.send(["type": "text", "text": "请继续完成当前操作：直接调用 desktop_act 执行下一步，或调用 finish_task 结束；不要只用语音回复。界面可能还在变化时可以先调用 wait。"])
+            }
+        }
+    }
+    private func liveAct(_ packet: Packet) {
+        guard phase == .live, chat == nil, prefs.allowClick, let source,
+              let id = packet["id"] as? String, let action = packet["action"] as? String else {
+            if let id = packet["id"] as? String, phase == .live {
+                send(["type": "op_result", "id": id, "status": "rejected", "outcome": "当前无法操作桌面"])
+            }
+            return
+        }
+        guard liveCall == nil, thinkCall == nil else {
+            send(["type": "op_result", "id": id, "status": "rejected", "outcome": "上一步操作还在执行，请等待结果"])
+            return
+        }
+        liveCall = id
+        if !operatorActive {
+            operatorActive = true
+            source.stream.minInterval = 0.32
+            runner.beginOperator()
+        }
+        touchOperator()
+        let target = packet["target"] as? String ?? ""
+        let verb = action
+        var arg = ""
+        switch action {
+        case "click", "double_click": arg = target
+        case "type": arg = packet["text"] as? String ?? ""
+        case "press": arg = packet["keys"] as? String ?? ""
+        case "menu": arg = packet["menu"] as? String ?? ""
+        case "open_app": arg = packet["app"] as? String ?? ""
+        case "wait": break
+        default:
+            liveCall = nil
+            send(["type": "op_result", "id": id, "status": "rejected", "outcome": "不支持的操作 \(action)"])
+            return
+        }
+        let command = Command(verb: verb, arg: arg)
+        let prefs = self.prefs
+        let hint = action == "type" ? target : ""
+        Trace.log("op.request", ["id": id, "action": action, "arg": String(arg.prefix(80))])
+        operatorWork?.cancel()
+        operatorWork = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.runner.act(command, target: hint, source: source, prefs: prefs)
+            guard !Task.isCancelled, self.liveCall == id, self.phase == .live else { return }
+            self.liveCall = nil
+            self.touchOperator()
+            Trace.log("op.result", ["id": id, "ok": result.ok, "obs": result.observation,
+                                    "outcome": String(result.outcome.prefix(100)), "digest": result.digest.count])
+            self.send(["type": "op_result", "id": id, "status": result.ok ? "posted" : "not_executed",
+                       "observation": result.observation, "outcome": String(result.outcome.prefix(240)),
+                       "digest": result.digest, "app": result.app, "window": result.window])
+        }
+    }
+    private func liveThink(_ packet: Packet) {
+        guard phase == .live, chat == nil, prefs.allowClick, let source,
+              let id = packet["id"] as? String, let question = packet["question"] as? String else {
+            if let id = packet["id"] as? String, phase == .live {
+                send(["type": "think_result", "id": id, "ok": false])
+            }
+            return
+        }
+        guard liveCall == nil, thinkCall == nil else {
+            send(["type": "think_result", "id": id, "ok": false])
+            return
+        }
+        thinkCall = id
+        if !operatorActive {
+            operatorActive = true
+            source.stream.minInterval = 0.32
+            runner.beginOperator()
+        }
+        touchOperator()
+        let prefs = self.prefs
+        Trace.log("think.request", ["id": id, "q": String(question.prefix(120))])
+        operatorWork?.cancel()
+        operatorWork = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.runner.think(question, prefs: prefs)
+            guard !Task.isCancelled, self.thinkCall == id, self.phase == .live else { return }
+            self.thinkCall = nil
+            self.touchOperator()
+            Trace.log("think.result", ["id": id, "ok": result.ok, "chars": result.advice.count,
+                                        "advice": String(result.advice.prefix(140))])
+            self.send(["type": "think_result", "id": id, "ok": result.ok,
+                       "advice": String(result.advice.prefix(1500))])
+        }
+    }
+    private func operatorDone(_ packet: Packet) {
+        resetOperator(cancelled: false)
+        let status = packet["status"] as? String ?? "completed"
+        let summary = packet["summary"] as? String ?? ""
+        Trace.log("task.done", ["id": packet["id"] ?? "", "status": status, "summary": String(summary.prefix(80))])
+        guard phase == .live else { return }
+        message(status == "completed" ? "任务完成：" + summary : "任务未完成：" + summary, duration: 6)
+    }
     private func restore() {
         hideText?.cancel(); hideText = nil
         if locator.busy { return }
@@ -353,6 +500,7 @@ import AppKit
         frames?.cancel(); frames = nil; source?.stopLive()
         watchdog?.cancel(); watchdog = nil
         hideText?.cancel(); hideText = nil
+        resetOperator(cancelled: true)
         source = nil; bar.activity.clear(); bar.answers.clear(); lastInput = 0; lastFrame = 0
         runner.cancel()
         locator.resetSession(); link.close(); audio.stop()
@@ -415,6 +563,11 @@ import AppKit
             return
         }
         Trace.log("user.cancel", ["reason": reason, "stage": stage.rawValue])
+        if operatorActive || liveCall != nil || thinkCall != nil {
+            resetOperator(cancelled: true)
+            if phase == .live { send(["type": "cancel"]); restore(); message(reason, duration: 3) }
+            return
+        }
         if runner.active {
             runner.cancel()
             if phase == .live { restore(); message(reason, duration: 3) }
@@ -553,6 +706,7 @@ import AppKit
         do { try audio.start() } catch { halt(Problem(problemCode(error)).label); return }
         Trace.log("session.online", ["model": prefs.live])
         phase = .live; liveSince = epoch; lastInput = 0; lastFrame = 0
+        screen.stream.minInterval = 1
         bar.render(.live, defaultLine)
         let shared = screen.page == nil ? "正在共享主屏和麦克风" : "正在共享框选网页和麦克风"
         status?.button?.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: shared)
@@ -612,7 +766,9 @@ import AppKit
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                 guard let self, self.source === screen else { return }
                 let t = now()
-                if t - start >= 600 { self.halt("已到 10 分钟上限，停止共享"); return }
+                // No fixed session length: a user-started session keeps running
+                // until the user stops it, the screen source fails, or the
+                // microphone stops delivering input for a long while.
                 if t - max(start, self.lastInput) > 5 { self.halt(Problem("microphone").label); return }
                 // A reserved feedback frame temporarily replaces the periodic stream.
                 let frameLimit: TimeInterval = screen.stream.isReserved ? 14 : 8
@@ -736,11 +892,22 @@ import AppKit
             locator.interruptedByCore(paused: Spot.boolean(packet["paused"]) == true)
             restore()
         case "dismiss":
+            resetOperator(cancelled: true)
             runner.cancel()
             locator.recordStop(.cancelled)
             audio.interrupt(); bar.answers.hide(); locator.reset(); restore()
         case "clear":
             if let id = packet["id"] as? String { locator.clear(id) }
+        case "live_act":
+            liveAct(packet)
+        case "live_think":
+            liveThink(packet)
+        case "op_cancel":
+            Trace.log("op.cancel", ["id": packet["id"] ?? ""])
+            operatorWork?.cancel(); operatorWork = nil
+            liveCall = nil; thinkCall = nil
+        case "operator_done":
+            operatorDone(packet)
         case "task":
             guard phase == .live, chat == nil, prefs.allowClick, let source,
                   let id = packet["id"] as? String, let goal = packet["goal"] as? String else { return }

@@ -10,14 +10,18 @@ import Foundation
 @MainActor final class TaskRunner {
     struct Failure: Error { let message: String }
 
-    static let maxSteps = 16
-    static let maxSeconds: TimeInterval = 120
+    // Long-running goals are not cut off by a fixed step count or a ten minute
+    // clock. The loop ends on explicit done/fail, cancellation, repeated
+    // no-progress operations or this very generous runaway guard.
+    static let maxSteps = 2000
+    static let batchLimit = 16
 
     private var generation = 0
     private var task: Task<Void, Never>?
     private var runScope = AppScope(discover: true)
     private var runBinding: DesktopFocus?
     private var planner = PlannerClient()
+    private var opRecent: [String] = []
     var active: Bool { task != nil }
     var onUpdate: (String) -> Void = { _ in }
     var onFinish: (_ id: String, _ status: String, _ summary: String) -> Void = { _, _, _ in }
@@ -26,12 +30,11 @@ import Foundation
         cancel()
         generation &+= 1
         let token = generation
-        let deadline = now() + Self.maxSeconds
         runScope = AppScope(discover: true)
         runBinding = nil
         task = Task { [weak self] in
             guard let self else { return }
-            let result = await self.loop(goal: goal, source: source, prefs: prefs, deadline: deadline, token: token)
+            let result = await self.loop(goal: goal, source: source, prefs: prefs, token: token)
             guard self.generation == token else { return }
             self.task = nil
             self.onFinish(id, result.0, result.1)
@@ -46,106 +49,303 @@ import Foundation
 
     private func current(_ token: Int) -> Bool { !Task.isCancelled && generation == token }
 
-    private func loop(goal: String, source: ScreenSource, prefs: Preferences, deadline: TimeInterval,
+    /// Reset the short action history attached to advisor questions when a new
+    /// realtime operation begins.
+    func beginOperator() { opRecent = [] }
+
+    struct ActResult {
+        let ok: Bool
+        let outcome: String
+        let digest: String
+        let app: String
+        let window: String
+        let observation: String
+    }
+
+    /// Realtime operator primitive: run exactly one command on the shared
+    /// screen, wait for the window's readable text to settle, then return the
+    /// fresh text so the live model can decide its next action from what is
+    /// actually on screen. Never throws: failures come back as data.
+    func act(_ command: Command, target: String, source: ScreenSource, prefs: Preferences) async -> ActResult {
+        let started = now()
+        let before = await readable(limit: 2400)
+        var outcome = ""
+        var ok = true
+        do {
+            if command.verb == "wait" {
+                outcome = "已等待并重新读取画面"
+            } else if command.verb == "type" {
+                outcome = try await type(command.arg, target: target, source: source)
+            } else {
+                outcome = try await execute(command, source: source, prefs: prefs)
+            }
+        } catch is CancellationError {
+            return ActResult(ok: false, outcome: "已取消", digest: "", app: "", window: "", observation: "failed")
+        } catch let error as Failure {
+            ok = false; outcome = error.message
+        } catch {
+            ok = false; outcome = Problem(problemCode(error)).label
+        }
+        let settled = await settle(previous: before.digest, limit: 2400)
+        var observation = command.verb == "wait" ? (settled.changed ? "changed" : "unchanged")
+            : (settled.changed ? "changed" : (ok ? "unchanged" : "failed"))
+        if ok && !settled.changed && command.verb != "wait" {
+            outcome += "（界面没有变化，这一步可能没有生效：请看可读文本里的提示，不要原样重复）"
+            observation = "unchanged"
+        }
+        Trace.log("op.settle", ["verb": command.verb, "ok": ok, "obs": observation,
+                                "ms": millis(started), "outcome": String(outcome.prefix(80))])
+        let record = "\(command.summary) → " + (ok ? String(outcome.prefix(60)) : "失败：" + String(outcome.prefix(60)))
+        opRecent.append(record)
+        if opRecent.count > 10 { opRecent.removeFirst(opRecent.count - 10) }
+        return ActResult(ok: ok, outcome: outcome, digest: settled.digest,
+                         app: settled.app, window: settled.window, observation: observation)
+    }
+
+    /// Generic deliberation tool: hand the current decision question, the fresh
+    /// readable window state and recent actions to the advisor model, and
+    /// return its short recommendation. The live model still chooses and acts.
+    func think(_ question: String, prefs: Preferences) async -> (ok: Bool, advice: String) {
+        let started = now()
+        let info = await readable(limit: 2400)
+        var lines = ["现在要决定的事：\(question)", "应用：\(info.app)　窗口：\(info.window)"]
+        if info.digest.isEmpty {
+            lines.append("当前窗口可读文本：无")
+        } else {
+            lines.append("当前窗口可读文本（来自辅助功能树，可能与画面不完全同步）：")
+            lines.append(info.digest)
+        }
+        if opRecent.isEmpty {
+            lines.append("最近操作：无")
+        } else {
+            lines.append("最近操作：")
+            lines.append(contentsOf: opRecent)
+        }
+        lines.append("请只依据以上可读文本和普遍规则，给出下一步最具体、可执行的建议：明确说出要选择/点击哪些目标，或是否等待。")
+        do {
+            let advice = try await planner.advise(context: lines.joined(separator: "\n"))
+            Trace.log("think.done", ["ms": millis(started), "chars": advice.count])
+            return (true, advice)
+        } catch is CancellationError {
+            return (false, "")
+        } catch {
+            Trace.log("think.failed", ["ms": millis(started), "why": problemCode(error)])
+            return (false, "")
+        }
+    }
+
+    private func readable(limit: Int) async -> (digest: String, app: String, window: String) {
+        guard let binding = await contextBinding() else {
+            return ("", NSWorkspace.shared.frontmostApplication?.localizedName ?? "未知", "")
+        }
+        let digest = AXDigest.text(for: binding, limit: limit)
+        let title = (Access.read(binding.focus.window, "AXTitle") as? String) ?? ""
+        return (digest, binding.focus.app.localizedName ?? binding.focus.app.bundleIdentifier ?? "未知", title)
+    }
+
+    /// Wait for readable state to change after an action, then for it to stay
+    /// still briefly. Returns early when nothing changes, so a fast click does
+    /// not pay a fixed sleep and a multi-step transition settles in one call.
+    private func settle(previous: String, limit: Int) async -> (digest: String, app: String, window: String, changed: Bool) {
+        let start = now()
+        var last = previous
+        var latest = await readable(limit: limit)
+        var changed = latest.digest != previous
+        if changed { last = latest.digest }
+        var lastChange = start
+        while now() - start < 2.6 {
+            if Task.isCancelled { break }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            let current = await readable(limit: limit)
+            latest = current
+            if current.digest != last {
+                last = current.digest
+                changed = true
+                lastChange = now()
+            } else if changed {
+                if now() - lastChange >= 0.28 { break }
+            } else if now() - start >= 0.75 {
+                break
+            }
+        }
+        return (latest.digest, latest.app, latest.window, changed)
+    }
+
+    private func loop(goal: String, source: ScreenSource, prefs: Preferences,
                       token: Int) async -> (String, String) {
         var recent: [String] = []
         var failedSignature = ""
         var failureStreak = 0
         var lastSignature = ""
         var repeatStreak = 0
+        var lastDigest = ""
+        var idleWaits = 0
+        var executed = 0
         for step in 1...Self.maxSteps {
             if !current(token) { return ("cancelled", "已取消") }
-            if now() > deadline { return ("failed", "超过任务时限") }
             let still: Still
-            do { still = try await source.capture(detail: false) }
-            catch {
+            do { still = try await source.capture(detail: false) } catch {
                 Trace.log("task.capture_failed", ["step": step, "code": problemCode(error)])
                 return ("failed", "无法获取屏幕画面")
             }
             let jpeg: String
-            do { jpeg = try await still.jpeg(detail: false) }
-            catch { return ("failed", "无法编码屏幕画面") }
+            do { jpeg = try await still.jpeg(detail: false) } catch { return ("failed", "无法编码屏幕画面") }
             if !current(token) { return ("cancelled", "已取消") }
+            // Generic local observation: the accessible text of the window the
+            // task is working on. Optional, never fatal.
+            var digest = ""
+            if let binding = await contextBinding() {
+                digest = AXDigest.text(for: binding)
+            }
+            if !digest.isEmpty, digest != lastDigest {
+                lastDigest = digest
+                repeatStreak = 0
+                failureStreak = 0
+                failedSignature = ""
+            }
+            if !digest.isEmpty {
+                Trace.log("task.context", ["step": step, "chars": digest.count, "text": String(digest.prefix(2600))])
+            }
             onUpdate("第 \(step) 步 · 正在看屏幕")
             let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "未知"
             let bound = runBinding?.focus.app.localizedName ?? "无（执行时自动绑定当前前台窗口）"
-            let context = plannerContext(goal: goal, step: step, recent: recent, front: front, bound: bound)
+            let context = plannerContext(goal: goal, step: step, executed: executed, recent: recent,
+                                         front: front, bound: bound, digest: digest)
             let raw: String
             do {
                 raw = try await planner.next(context: context, jpeg: jpeg)
+            } catch is CancellationError {
+                return ("cancelled", "已取消")
             } catch let error as Failure {
+                if !current(token) { return ("cancelled", "已取消") }
                 Trace.log("task.planner_failed", ["step": step, "why": String(error.message.prefix(80))])
                 return ("failed", "规划模型不可用：\(error.message)")
             } catch {
+                if !current(token) { return ("cancelled", "已取消") }
                 Trace.log("task.planner_failed", ["step": step, "why": problemCode(error)])
                 return ("failed", "规划模型不可用：\(Problem(problemCode(error)).label)")
             }
             if !current(token) { return ("cancelled", "已取消") }
-            guard let command = Command.parse(raw) else {
-                recent.append("第 \(step) 步：上一条回复无法解析（\(String(raw.prefix(50)).replacingOccurrences(of: "\n", with: " "))），只输出一条命令")
-                Trace.log("task.parse_failed", ["step": step, "text": String(raw.prefix(100))])
+            let commands = Array(Command.parseAll(raw).prefix(Self.batchLimit))
+            guard !commands.isEmpty else {
+                recent.append("第 \(step) 步：上一条回复无法解析（\(String(raw.prefix(60)).replacingOccurrences(of: "\n", with: " "))），只输出命令")
+                Trace.log("task.parse_failed", ["step": step, "text": String(raw.prefix(160))])
+                if recent.count > 12 { recent.removeFirst(recent.count - 12) }
                 continue
             }
-            Trace.log("task.step", ["step": step, "verb": command.verb, "arg": String(command.arg.prefix(100))])
-            if command.verb == "done" { return ("completed", goal) }
-            if command.verb == "fail" { return ("failed", command.arg.isEmpty ? "无法继续" : String(command.arg.prefix(60))) }
-            onUpdate("第 \(step) 步 · \(command.summary)")
-            let signature = command.verb + " " + command.arg
-            repeatStreak = signature == lastSignature ? repeatStreak + 1 : 1
-            lastSignature = signature
-            if repeatStreak >= 3 {
-                Trace.log("task.stalled", ["step": step, "verb": command.verb])
-                return ("failed", "同一命令重复 \(repeatStreak) 次仍没有进展")
-            }
-            do {
-                let outcome = try await execute(command, source: source, prefs: prefs)
-                recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → \(outcome)")
-                failureStreak = 0; failedSignature = ""
-            } catch is CancellationError {
-                return ("cancelled", "已取消")
-            } catch let error as Failure {
-                recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(error.message)")
-                Trace.log("task.result", ["step": step, "ok": false, "why": String(error.message.prefix(80))])
-                failureStreak = failedSignature == signature ? failureStreak + 1 : 1
-                failedSignature = signature
-                if failureStreak >= 3 {
-                    return ("failed", "同一操作连续失败：\(command.summary)")
+            let batchSummary = commands.map { $0.verb == "wait" ? "wait" : $0.summary }.joined(separator: " → ")
+            onUpdate("第 \(step) 步 · " + batchSummary)
+            Trace.log("task.plan", ["step": step, "batch": commands.count,
+                                    "commands": commands.map { "\($0.verb) \(String($0.arg.prefix(40)))" }])
+            var finished: (String, String)?
+            for (offset, command) in commands.enumerated() {
+                if !current(token) { return ("cancelled", "已取消") }
+                Trace.log("task.step", ["step": step, "n": offset + 1, "verb": command.verb,
+                                        "arg": String(command.arg.prefix(100))])
+                if command.verb == "done" { finished = ("completed", goal); break }
+                if command.verb == "fail" {
+                    finished = ("failed", command.arg.isEmpty ? "无法继续" : String(command.arg.prefix(60)))
+                    break
                 }
-            } catch {
-                let label = Problem(problemCode(error)).label
-                recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(label)")
-                Trace.log("task.result", ["step": step, "ok": false, "why": problemCode(error)])
-                failureStreak = failedSignature == signature ? failureStreak + 1 : 1
-                failedSignature = signature
-                if failureStreak >= 3 {
-                    return ("failed", "同一操作连续失败：\(command.summary)")
+                let signature = command.verb + " " + command.arg
+                if command.verb == "wait" {
+                    idleWaits += 1
+                    if idleWaits > 40 { return ("failed", "长时间等待仍没有进展") }
+                } else {
+                    idleWaits = 0
+                    repeatStreak = signature == lastSignature ? repeatStreak + 1 : 1
+                    lastSignature = signature
+                    if repeatStreak >= 3 {
+                        Trace.log("task.stalled", ["step": step, "verb": command.verb,
+                                                   "arg": String(command.arg.prefix(60))])
+                        return ("failed", "同一操作连续执行 \(repeatStreak) 次仍没有进展：\(command.summary)")
+                    }
+                }
+                do {
+                    let outcome = try await execute(command, source: source, prefs: prefs)
+                    executed += 1
+                    recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → \(outcome)")
+                    Trace.log("task.result", ["step": step, "ok": true, "verb": command.verb,
+                                              "arg": String(command.arg.prefix(80)), "outcome": String(outcome.prefix(100))])
+                    failureStreak = 0; failedSignature = ""
+                } catch is CancellationError {
+                    return ("cancelled", "已取消")
+                } catch let error as Failure {
+                    recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(error.message)")
+                    Trace.log("task.result", ["step": step, "ok": false, "verb": command.verb,
+                                              "arg": String(command.arg.prefix(80)), "why": String(error.message.prefix(100))])
+                    failureStreak = failedSignature == signature ? failureStreak + 1 : 1
+                    failedSignature = signature
+                    if failureStreak >= 3 {
+                        return ("failed", "同一操作连续失败：\(command.summary)")
+                    }
+                } catch {
+                    let label = Problem(problemCode(error)).label
+                    recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(label)")
+                    Trace.log("task.result", ["step": step, "ok": false, "verb": command.verb,
+                                              "arg": String(command.arg.prefix(80)), "why": problemCode(error)])
+                    failureStreak = failedSignature == signature ? failureStreak + 1 : 1
+                    failedSignature = signature
+                    if failureStreak >= 3 {
+                        return ("failed", "同一操作连续失败：\(command.summary)")
+                    }
+                }
+                if failureStreak >= 2 {
+                    recent.append("注意：上一操作已连续失败 \(failureStreak) 次，下一步换一种方式或 wait，不要重复同一命令")
+                }
+                if recent.count > 12 { recent.removeFirst(recent.count - 12) }
+                // Let the UI settle between consecutive pointer/key actions in a batch.
+                if offset < commands.count - 1, ["click", "double_click", "press", "menu"].contains(command.verb) {
+                    try? await Task.sleep(nanoseconds: 140_000_000)
                 }
             }
-            if failureStreak >= 2 {
-                recent.append("注意：上一操作已连续失败 \(failureStreak) 次，下一步必须换一种方式，不要重复同一命令")
-            }
-            if recent.count > 8 { recent.removeFirst(recent.count - 8) }
-            try? await Task.sleep(nanoseconds: 420_000_000)
+            if let finished { return finished }
+            try? await Task.sleep(nanoseconds: 260_000_000)
         }
         return ("failed", "超过 \(Self.maxSteps) 步仍未完成")
     }
 
     private func quoted(_ value: String) -> String { "\"\(value)\"" }
 
-    private func plannerContext(goal: String, step: Int, recent: [String], front: String, bound: String) -> String {
+    private func plannerContext(goal: String, step: Int, executed: Int, recent: [String],
+                                front: String, bound: String, digest: String) -> String {
         var lines = [
             "用户目标：\(goal)",
-            "当前步骤：第 \(step)/\(Self.maxSteps) 步",
+            "当前步骤：第 \(step) 轮规划（已执行 \(executed) 个动作）",
             "最前应用：\(front)",
             "当前窗口：\(bound)",
         ]
+        if digest.isEmpty {
+            lines.append("当前窗口可读文本：无（只依据截图判断）")
+        } else {
+            lines.append("当前窗口可读文本（来自辅助功能树，可能与画面不完全同步）：")
+            lines.append(digest)
+        }
         if recent.isEmpty { lines.append("最近操作：无") }
         else {
             lines.append("最近操作：")
             lines.append(contentsOf: recent)
         }
-        lines.append("请只看最新截图，输出下一条命令。")
+        lines.append("请根据最新截图和以上信息，输出下一步的一条或多条命令（每行一条）。")
         return lines.joined(separator: "\n")
+    }
+
+    /// Window used for the optional accessible-text digest. Bind the frontmost
+    /// window when there is no binding yet so the first planning step already
+    /// sees what the user is looking at.
+    private func contextBinding() async -> DesktopFocus? {
+        if let binding = runBinding {
+            if let fresh = await follow(binding, seconds: 0.35) {
+                runBinding = fresh
+                return fresh
+            }
+            runBinding = nil
+        }
+        if let fresh = try? await bindFrontmost() {
+            runBinding = fresh
+            return fresh
+        }
+        return nil
     }
 
     // MARK: Primitives
@@ -366,14 +566,15 @@ import Foundation
                        y: frame.minY + CGFloat(y) / 1000 * frame.height)
     }
 
-    private func type(_ raw: String, source: ScreenSource) async throws -> String {
+    private func type(_ raw: String, target hint: String = "", source: ScreenSource) async throws -> String {
         let text = raw
         guard !text.isEmpty else { throw Failure(message: "type 需要要写入的文字") }
         guard FieldEntry.accepts(text) else { throw Failure(message: "输入内容不符合安全规则或超过 120 字") }
         var binding = try await ensureBinding()
         let still = try await source.capture(detail: false)
         try binding.validate()
-        for target in ["文档正文", "正文", "文本区", "编辑区"] {
+        let labels = (hint.isEmpty ? [] : [hint]) + ["文档正文", "正文", "文本区", "编辑区"]
+        for target in labels {
             guard let hit = try? await NativeTarget.find(in: binding, action: .typeText, target: target,
                                                          viewport: still.viewport) else { continue }
             let point = hit.spot.quartz(still.viewport)
@@ -476,6 +677,19 @@ struct Command {
 
     private static let verbs: Set<String> = ["open_app", "menu", "press", "click", "double_click", "type", "wait", "done", "fail"]
 
+    static func parseAll(_ raw: String) -> [Command] {
+        var result: [Command] = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("```") { continue }
+            if let range = line.range(of: #"^\s*(?:[-*•]|\d+[\.\)、])\s*"#, options: .regularExpression) {
+                line.removeSubrange(range)
+            }
+            if let command = parse(line) { result.append(command) }
+        }
+        return result
+    }
+
     static func parse(_ raw: String) -> Command? {
         let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("```") }
@@ -515,33 +729,39 @@ struct Command {
     }()
 
     static let system = """
-    你是运行在 macOS 上的桌面操作执行器。每次只看最新截图，输出且只输出一条下一步命令（一行纯文本，不要解释、不要 markdown、不要代码块）。
+    你是运行在 macOS 上的桌面操作执行器，负责把用户目标持续推进到真正达成。每次根据最新截图与屏幕可读文本，输出下一步的 1 条或多条命令（每行一条，最多 16 条；不要解释、不要 markdown、不要代码块）。
     可用命令：
     open_app "应用名"
     menu "顶级菜单>菜单项"
     press "按键"       例如 press "cmd+n"、"enter"、"tab"、"escape"、"cmd+a"、"cmd+s"
     click "可见目标描述"
     double_click "可见目标描述"
-    type "文字"        把文字写入当前焦点的空白文本区或文档正文，不按回车；目标给出原文时必须逐字一致，目标只要求写古诗/一句话时自行写出一句贴切内容
-    wait
-    done               屏幕状态已经满足用户目标时输出
+    type "文字"        把文字写入当前焦点的空白文本区或文档正文，不按回车
+    wait               等待画面变化或对手/系统处理，之后再观察
+    done               用户目标已经真正达成时输出，单独一行
     fail "原因"        确实无法继续时输出
-    规则：
-    - 只做下一步，等新截图和执行结果后再决定后续。
+    执行方式与规则：
+    - 需要连续操作同一界面时，把一串动作写成多行一次输出（例如依次选中多个项目再点确认按钮、先点输入框再输入）；本机会按顺序执行完，再给你新截图和结果。
+    - 每条命令单独一行；click/type/menu/open_app/fail 的文本参数用双引号包裹；不要输出坐标，不要输出注释、编号说明或多余文字。
+    - 持续性目标（例如多轮交互、等待对手行动、直到胜负或最终结果出现）：一直观察和行动，直到目标真正达成为止；完成一个小步骤不等于完成目标，不要提前输出 done。目标包含“赢/胜利/打完一整局/直到…出现”时，只有画面明确出现对应最终结果才输出 done。
+    - 如果目标针对“当前这一局/这一盘/本次/这一把”，画面一旦出现最终结果就立即结束：达成目标只输出 done；没有达成则输出 fail "本局未达成目标" 并停止。绝不要点击“再来一局、重新发牌、重新开始、刷新”等按钮，也不要自行开始新一局，除非用户明确要求重试或一直玩到成功。
+    - 对局类目标：每次决策前先汇总画面与可读文本中的完整局面（轮到谁、桌面上的牌型、自己的全部手牌、各家剩余张数、已出过的牌），选择能推进获胜并保留后续收尾能力的行动；不要使用界面上的提示按钮替你做选择。
+    - 当前还轮不到你操作、正在加载或需要等待变化时，输出 wait；下一轮会拿到新截图重新判断。
+    - 局面判断依据截图与“屏幕可读文本”里的全部信息自行推理，并结合最近操作；不要使用界面上的“提示、自动选择、托管、一键完成”等辅助功能代替自己的决策，除非用户明确要求。
+    - 同一命令在画面没有变化时不要连续重复超过两次；失败或没有进展时换一种方式，或输出 wait。
     - 新建文档优先用快捷键（如 press "cmd+n"）或 menu。
     - 输入文字前确认光标已在空白文档或输入框内；type 在已有文档中默认追加到末尾，若需整体替换先 press "cmd+a" 再 type。
-    - 不要输出坐标，不要假设截图中不存在的控件；不要重复已经失败且完全相同的命令。
-    - 后台没有已绑定窗口时，click / type / press 会自动作用于当前最前的窗口；如果目标应用不在最前面，先 open_app 切换。
-    - 用户明确说“不要按回车”就不要按 enter。目标达成后立刻只输出 done。
-    - 如果最近操作显示某一步失败，下一步必须换一种命令或改参数；同一命令失败两次后就不要再输出它。
-    - open_app 成功后不要再重复 open_app；截图已显示目标应用在最前面且有可输入文档时，直接 type 写入或点击文档内容。
-    - 已经出现空白文档窗口后，下一步直接 type 输入文字，不要再 open_app 或 cmd+n。
+    - 用户明确说“不要按回车”就不要按 enter。
+    - 不要输出 return，回车键只能写作 enter。
+    - 不要点击窗口标题栏、文档名标题、红黄绿窗口控制按钮或菜单栏。窗口已由本机自动聚焦，直接 type 写入正文或点击窗口内容。
     - 用户要求写入长文字时，一次 type 写完整篇内容（保持原文），不要分多步重复输入；不要自行添加标题、换行或回车。
     - 只有用户目标明确要求“保存、另存为、命名、新建文件、打开文件”时才 press "cmd+s" 或操作保存/打开对话框；只要求输入、修改、查看文字时绝不保存，也不要碰文件名输入框。
     - 出现保存、打开、选择文件等对话框而目标没要求保存或打开时，按 escape 关闭它，然后继续或 done。
-    - 最近操作显示文字已成功写入、对照最新截图内容与用户目标一致时，下一步立即只输出 done，不要再做任何附加操作。
-    - 不要点击窗口标题栏、文档名标题、红黄绿窗口控制按钮或菜单栏。窗口已由本机自动聚焦，直接 type 写入正文或点击窗口内容。
-    - 不要输入 return，回车键只能写作 enter。
+    - 最近操作显示文字已成功写入且与用户目标一致、或画面已满足目标时，只输出 done，不要再做附加操作。
+    - 如果最近操作显示某一步失败，下一步换一种命令或改参数；同一命令失败两次后就不要再输出它。
+    - open_app 成功后不要再重复 open_app；目标应用已在前台且已有可操作窗口时直接操作，不要重复打开。
+    - 已经出现空白文档窗口后，下一步直接 type 输入文字，不要再 open_app 或 cmd+n。
+    - 用户自己电脑上打开的本地游戏或互动页面同样属于可执行目标：按用户目标持续观察、决策并操作，直到目标真正达成。
     """
 
     private static let preferred = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash", "gemini-2.5-flash"]
@@ -606,7 +826,25 @@ struct Command {
         return Self.preferred[0]
     }
 
+    static let advisorSystem = """
+    你是桌面操作任务的决策顾问，只负责动脑，不负责操作。根据“现在要决定的事”、当前窗口可读文本和最近操作，给出下一步最稳妥、具体、可执行的建议。
+    - 只依据可读文本里真实存在的状态、数值和按钮/选项作判断；不要编造不存在的目标；建议里用到的目标名称必须原样照抄可读文本里的标签。
+    - 遵守该任务所在领域（游戏、编辑器、表单、网页等）的普遍规则。对局类任务先把完整局面读清楚（轮次、桌面牌/状态、自己的全部手牌或资源、已选、可点项、提示行），推演合法走法后再给建议；不要建议使用提示、托管、自动选择等辅助功能，除非任务明确要求。
+    - 只给一个明确的下一步建议，最多两句话，直接说做什么（例如“选择 红桃Q 和 梅花Q，然后点 出牌”），不要长篇解释、不要 markdown、不要复述整段局面。
+    """
+
     func next(context: String, jpeg: String) async throws -> String {
+        try await generate(system: Self.system, context: context, jpeg: jpeg,
+                           maxTokens: 4096, temperature: 0.1, tag: "task.planner")
+    }
+
+    func advise(context: String) async throws -> String {
+        try await generate(system: Self.advisorSystem, context: context, jpeg: nil,
+                           maxTokens: 800, temperature: 0.2, tag: "think.advisor")
+    }
+
+    private func generate(system: String, context: String, jpeg: String?,
+                          maxTokens: Int, temperature: Double, tag: String) async throws -> String {
         let key = try key()
         let model = try await resolveModel(key: key)
         guard var components = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
@@ -617,13 +855,12 @@ struct Command {
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var parts: [Packet] = [["text": context]]
+        if let jpeg { parts.append(["inlineData": ["mimeType": "image/jpeg", "data": jpeg]]) }
         let body: Packet = [
-            "systemInstruction": ["parts": [["text": Self.system]]],
-            "contents": [["role": "user", "parts": [
-                ["text": context],
-                ["inlineData": ["mimeType": "image/jpeg", "data": jpeg]],
-            ]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 2048],
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": ["temperature": temperature, "maxOutputTokens": maxTokens],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let start = now()
@@ -638,12 +875,12 @@ struct Command {
                           let obj = try? JSONSerialization.jsonObject(with: data) as? Packet,
                           let candidates = obj["candidates"] as? [Packet], let first = candidates.first,
                           let content = first["content"] as? Packet,
-                          let parts = content["parts"] as? [Packet] else {
+                          let answerParts = content["parts"] as? [Packet] else {
                         throw TaskRunner.Failure(message: "回复为空或无法解析")
                     }
-                    let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = answerParts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { throw TaskRunner.Failure(message: "回复为空") }
-                    Trace.log("task.planner", ["model": model, "ms": millis(start), "chars": text.count, "attempts": attempt])
+                    Trace.log(tag, ["model": model, "ms": millis(start), "chars": text.count, "attempts": attempt])
                     return text
                 }
                 lastError = "HTTP \(http.statusCode)"
@@ -654,13 +891,15 @@ struct Command {
                 throw error
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
             } catch let error as TaskRunner.Failure {
                 lastError = error.message
             } catch {
                 lastError = (error as? URLError)?.code == .timedOut ? "请求超时" : "网络错误"
             }
             if attempt < 3 {
-                Trace.log("task.planner_retry", ["step": attempt, "why": lastError])
+                Trace.log(tag + "_retry", ["step": attempt, "why": lastError])
                 try? await Task.sleep(nanoseconds: 800_000_000)
             }
         }

@@ -314,6 +314,10 @@ private struct CheckFailure: Error {
         try check(KeyCommand.combo("cmd+c")?.flags.contains(.maskCommand) == true, "key flags")
         try check(KeyCommand.combo("cmd+n")?.flags == .maskCommand && KeyCommand.combo("cmd+shift+a")?.flags.contains(.maskShift) == true, "key letters")
         try check(KeyCommand.combo("cmd+q") == nil && KeyCommand.combo("cmd+shift+q") == nil, "key letters deny quit")
+        let batch = Command.parseAll("click \"梅花2\"\nclick \"出牌\"\ndone\n")
+        try check(batch.count == 3 && batch[0].arg == "梅花2" && batch[1].arg == "出牌" && batch[2].verb == "done", "batch commands")
+        try check(Command.parseAll("click \"未闭合\nwait").count == 1, "unclosed command skipped")
+        try check(Command.parseAll("1. click \"不出\"\n2. wait").map(\.verb) == ["click", "wait"], "numbered batch")
         let shape: Packet = ["id": "box", "kind": "rect", "points": [0, 0, 400, 250]]
         let scene = try Artwork().applying([shape])
         try check(scene.shapes.count == 1, "add one object")

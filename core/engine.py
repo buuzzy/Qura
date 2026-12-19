@@ -16,13 +16,13 @@ from time import monotonic
 if __package__:
     from .compatible import ChatCodec
     from .ground import Grounding, InvalidPoint, parse, request, target_text
-    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
 else:
     # The host starts Python in isolated mode (-I) and does not rely on the cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compatible import ChatCodec
     from ground import Grounding, InvalidPoint, parse, request, target_text
-    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
 
 if __package__:
     from . import studio
@@ -61,6 +61,52 @@ def plain_input(value):
     return not SENSITIVE.search(text) and not re.search(
         r'@|[/\\]|[<>`$;|&]|^[-=+]|\.[a-z]{2,}\b|\d[\d -]{3,}\d|[a-z0-9_-]{20,}|'
         r'token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:', text)
+
+
+def live_action(args):
+    """Validate one realtime operator action; return a clean dict or None."""
+    if not isinstance(args, dict) or not isinstance(args.get('action'), str) or args['action'] not in LIVE_ACTIONS:
+        return None
+    action = args['action']
+    out = {'action': action}
+    try:
+        if action in ('click', 'double_click'):
+            if set(args) != {'action', 'target'}:
+                return None
+            target = target_text(args.get('target'))
+            if SENSITIVE.search(normalized(target)):
+                return None
+            out['target'] = target
+        elif action == 'type':
+            if set(args) != {'action', 'target', 'text'}:
+                return None
+            target = target_text(args.get('target'))
+            text = args.get('text')
+            if not plain_input(text) or SENSITIVE.search(normalized(target)):
+                return None
+            out.update(target=target, text=text)
+        elif action == 'press':
+            if set(args) != {'action', 'keys'} or not valid_keys(args.get('keys')):
+                return None
+            out['keys'] = args['keys']
+        elif action == 'menu':
+            if set(args) != {'action', 'menu'} or not valid_menu(args.get('menu')):
+                return None
+            out['menu'] = args['menu']
+        elif action == 'open_app':
+            if set(args) != {'action', 'app'}:
+                return None
+            app = args.get('app')
+            if (not isinstance(app, str) or not re.fullmatch(r'[\w .\-]{1,64}', app) or not app.strip()
+                    or SENSITIVE.search(normalized(app))):
+                return None
+            out['app'] = app.strip()
+        elif action == 'wait':
+            if set(args) != {'action'}:
+                return None
+    except ValueError:
+        return None
+    return out
 
 
 def valid_keys(value):
@@ -267,6 +313,8 @@ class Engine:
         self.work = None
         self.track_resources = False
         self.voice_task = None
+        self.live_call = None
+        self.think_call = None
 
     def reply(self, call, status, resume=True, details=None):
         if call and self.codec:
@@ -283,6 +331,12 @@ class Engine:
         job, self.pending = self.pending, None
         task, self.page_task = self.page_task, None
         out = [event('clear', id=job.uid)] if job else []
+        live, self.live_call = self.live_call, None
+        think, self.think_call = self.think_call, None
+        if live:
+            out.append(event('op_cancel', id=live[0]))
+        if think:
+            out.append(event('op_cancel', id=think[0]))
         if task:
             self.retired_keys.extend(task.keys)
             if self.codec:
@@ -573,9 +627,43 @@ class Engine:
             self.voice_task = None
             self.codec.cancel_action()
             return self.abandon() + [event('dismiss')] + self.reply(call, 'cancelled', False)
+        if name in ('desktop_act', 'finish_task', 'think'):
+            # Realtime operator: the live model executes directly on the shared
+            # screen, one verified action per call, with fresh readable state.
+            if not self.codec.desktop or not getattr(self.codec, 'gemini', False):
+                return self.reply(call, 'rejected', False, dict(status='rejected'))
+            if self.live_call is not None or self.think_call is not None or self.pending or self.page_task:
+                return self.reply(call, 'busy', True, dict(status='busy'))
+            if name == 'think':
+                if (not isinstance(args, dict) or set(args) != {'question'}
+                        or not isinstance(args.get('question'), str) or not 1 <= len(args['question'].strip()) <= 120
+                        or not args['question'].isprintable()):
+                    return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
+                self.last_voice_turn = self.codec.turn
+                self.think_call = call
+                self.count += 1
+                return [event('live_think', id=call[0], question=args['question'].strip(),
+                              callID=uid, responseID=self.codec.response_id)]
+            if name == 'desktop_act':
+                clean = live_action(args)
+                if clean is None:
+                    return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
+                self.last_voice_turn = self.codec.turn
+                self.live_call = call
+                self.count += 1
+                action = clean.pop('action')
+                return [event('live_act', id=call[0], action=action, callID=uid,
+                              responseID=self.codec.response_id, **clean)]
+            if (not isinstance(args, dict) or set(args) != {'status', 'summary'}
+                    or args.get('status') not in ('completed', 'failed')
+                    or not isinstance(args.get('summary'), str) or not args['summary'].isprintable()):
+                return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
+            summary = ' '.join(args['summary'].split())[:60]
+            self.count += 1
+            return ([event('operator_done', id=str(self.count), status=args['status'], summary=summary)] +
+                    self.reply(call, 'done', True, dict(status='done', outcome=summary)))
         if name == 'task':
-            # The voice model hands the whole desktop goal to the host loop and
-            # never drives individual steps. The host reports completion later.
+            # Legacy host-loop delegation (non-Gemini protocols only).
             if not self.codec.desktop:
                 return self.reject(call, 'step')
             if not isinstance(args, dict) or set(args) != {'goal'} or not isinstance(args.get('goal'), str):
@@ -704,6 +792,23 @@ class Engine:
         # open until an explicit finish/cancel or the local waiting timeout.
         if self.work and not self.pending and not tools and self.codec.decision_done:
             self.end_work()
+        operator = bool(self.codec and self.codec.desktop and getattr(self.codec, 'gemini', False))
+        if len(tools) > 1 and operator and not self.live_call and not self.think_call:
+            # A realtime operator may overshoot and emit several calls before it
+            # sees a result. Run only the first; tell the rest to wait.
+            first = tools[0]
+            if first['name'] in ('desktop_act', 'finish_task', 'think'):
+                out += self.tool(first)
+            else:
+                out += self.reply((first['id'], first['name']), 'rejected', False, dict(status='rejected'))
+            for m in tools[1:]:
+                uid, name = m['id'], m['name']
+                if (name in TOOLS and isinstance(uid, str) and 0 < len(uid) <= 256
+                        and uid.isprintable() and uid not in self.recent):
+                    self.recent.append(uid)
+                    out += self.reply((uid, name), 'busy', True, dict(status='busy'))
+            messages = [m for m in messages if m['type'] != 'tool']
+            tools = []
         if len(tools) > 1:
             # Reject the entire batch, even when the model included a cancellation.
             self.last_voice_turn = self.codec.turn
@@ -1046,6 +1151,29 @@ class Engine:
                 if not (features.audio_input if kind == 'mic' else features.image_input):
                     return []
                 return self.codec.media(kind, e['data'])
+            if kind == 'think_result':
+                call = self.think_call
+                if not call or not isinstance(e.get('id'), str) or e['id'] != call[0]:
+                    return []
+                self.think_call = None
+                ok = e.get('ok') is True
+                advice = e.get('advice') if isinstance(e.get('advice'), str) else ''
+                details = (dict(status='done', advice=advice[:1500]) if ok and advice.strip()
+                           else dict(status='unavailable', advice=''))
+                return self.reply(call, 'posted' if ok and advice.strip() else 'unavailable', True, details)
+            if kind == 'op_result':
+                call = self.live_call
+                if not call or not isinstance(e.get('id'), str) or e['id'] != call[0]:
+                    return []
+                self.live_call = None
+                status = e.get('status') if e.get('status') in ('posted', 'not_executed', 'rejected') else 'rejected'
+                observation = e.get('observation') if e.get('observation') in ('changed', 'unchanged', 'failed', 'unknown') else 'unknown'
+                details = dict(observation=observation,
+                               outcome=str(e.get('outcome') or '')[:260],
+                               screen=str(e.get('digest') or '')[:2400],
+                               app=str(e.get('app') or '')[:60],
+                               window=str(e.get('window') or '')[:120])
+                return self.reply(call, status, True, details)
             if kind == 'task_done':
                 if not isinstance(e.get('id'), str) or e.get('id') != self.voice_task:
                     return []

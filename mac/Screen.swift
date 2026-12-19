@@ -227,7 +227,7 @@ struct FrameGate {
         let digest = coalesce ? SHA256.hash(data: Data(jpeg.utf8)) : nil
         if let digest, lastEpoch == epoch, digest == lastDigest, time >= sentAt, time - sentAt < 4 {
             revision &+= 1
-            next = time + 1
+            next = time + minInterval
             return false
         }
         guard commit(token, at: time) else { return false }
@@ -235,13 +235,16 @@ struct FrameGate {
         return true
     }
     private(set) var next: TimeInterval = 0
+    /// Periodic upload spacing. The realtime operator lowers this while it is
+    /// acting so the model sees the result within a few hundred milliseconds.
+    var minInterval: TimeInterval = 1
     func ticket(at time: TimeInterval) -> Int? {
         !reserved && time >= next ? revision : nil
     }
     mutating func commit(_ token: Int, at time: TimeInterval) -> Bool {
         guard ticket(at: time) == token else { return false }
         revision &+= 1
-        next = time + 1
+        next = time + minInterval
         return true
     }
     mutating func reserve() {

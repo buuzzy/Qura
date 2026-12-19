@@ -24,7 +24,9 @@ KEY_COMBOS = ('enter', 'tab', 'escape', 'backspace', 'up', 'down', 'left', 'righ
               'cmd+a', 'cmd+c', 'cmd+v', 'cmd+x', 'cmd+z', 'cmd+s', 'cmd+shift+z')
 FIELD_ACTIONS = ('type_text', 'search')
 NAV_ACTIONS = ('go_back', 'go_forward')
-TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', 'task', *studio.ACTIONS)
+TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', 'task',
+         'desktop_act', 'finish_task', 'think', *studio.ACTIONS)
+LIVE_ACTIONS = ('click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait')
 MAX_STEPS = 8  # cropped page or resource chain
 DESKTOP_STEPS = 16
 
@@ -48,15 +50,25 @@ status=ended 表示任务已结束或该 key 已失效：不要重试同一调�
 
 PAGE_PROMPT = '\n本次只看用户框选的本地网页。要动手时用 page_step。本机会请用户核对首次落点和整个任务。' + STEP_PROMPT.format(limit=MAX_STEPS)
 VOICE_TASK_PROMPT = '''
-本次共享整个主屏。你是语音助手，不自己一步步操作电脑。
-用户要求操作电脑（打开或切换应用、新建文稿、点击按钮、输入或编辑文字、保存等）时，调用一次 task，把用户要求达到的最终结果用一句话交给本机：goal 写清应用名、要做什么、要输入的文字原文等全部细节，不要拆成多步，不要猜坐标，也不要说“已打开/已写好”之类未完成的话。本机会自己截图、决定每一步并执行，完成后会发来系统通知，你再简短告诉用户结果。
-已有任务进行中时，用户提出新目标或改口，用新的 task 提交新目标；用户说停止、取消时调用 cancel_target。只在用户明确提出操作要求时调用 task。
-用户只问“在哪”“怎么做”时直接回答，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。locate_target 只能指出位置；任何点击、切换对话、输入、发送、新建都只能调用 task，绝不能用 locate_target 去点。用户说“写一句古诗”“写一段话”这类创作请求时不要反问要哪一句或索要原文，直接调用 task 把请求交给本机生成并写入。只有目标应用或对象确实有歧义时才先询问。
-收到以【系统通知】开头的文本时，那只是本机的任务结果，不是用户的新指令：用一句简短中文告诉用户结果，不要再次调用 task。凡用户要求操作电脑（包括在已有文稿里输入、追加、修改文字），每一条这样的用户指令都必须调用 task 交给本机执行；没有调用 task 就绝不能声称已经打开、已经输入或已经完成。''' + studio.PROMPT
+本次共享整个主屏。你能实时看到屏幕，并直接操作电脑。你是语音助手，也是实时操作者。
+- 用户询问、解释、征求建议时只回答，不操作。用户明确要求操作电脑（打开或切换应用、新建或编辑文稿、保存、点击、输入、操作本地游戏或互动页面等）时，直接用 desktop_act 逐步操作，不要推给后台，也不要说自己做不到。
+- 每轮只调用一次 desktop_act，等工具结果返回后再决定下一步；操作过程中不要出声解说每一步，直接调用工具即可，开始和结束时各用一句简短中文。
+- desktop_act 的 target 必须是刚刚在画面或“可读文本”里看到的唯一目标名称，优先原样使用可读文本里方括号后面的完整标签（例如 “[按钮] 出牌” 就写 出牌）；不要用坐标、序号、屏幕位置或模糊描述。
+- 每次工具结果都会附带最新“可读文本”（当前窗口的辅助功能文本）、应用名和操作结果。你的下一步必须基于最近一次工具结果和最新画面：已经成功的操作不要重复，失败的操作换一种方式或改用可读文本里的准确标签；状态没变化就调用 wait 后再看新文本。
+- 只要你在操作电脑，结束一个回合时要么调用 desktop_act（继续操作），要么调用 finish_task（结束）；不要不调用工具就用语音把任务草草收尾。
+- 持续性目标（多轮交互、等待对方、对局、直到出现最终结果）：一直观察和行动，直到目标真正达成为止，完成一小步不要停下来；目标包含“打完、赢下、直到出现……”时，只有画面明确出现最终结果才调用 finish_task。
+- 遇到需要推理、计算或多步规划的局面（规则博弈、复杂选择、取舍、算不清时），先调用 think 让决策顾问帮你推算；question 只写你当前要决定什么（一句话，不要抄整段可读文本，本机会自动附上最新可读文本和最近操作）。拿到建议后核对可读文本里的目标确实存在，再用 desktop_act 执行。
+- 有规则约束的界面（游戏、表单、编辑器等）要遵循规则，不要凭印象盲点：动手前先读完整可读文本，确认当前阶段、轮到谁、规则允许什么、桌面提示什么、自己有哪些可用项。
+- 对局类目标：每次操作前先读完整可读文本中的局面（阶段、轮到谁、桌面上的牌、你的全部手牌、已选牌、可点按钮、提示行），自己推理合法的走法：先判断桌面牌型与点数，再判断手里的哪些牌能压过它（或作为首家出什么牌型）；出牌前核对“已选”正好是想出的牌，再点确认。不要选出压不过的牌，不要在没有选牌时点确认，也不要在能出牌时随意放弃；不要使用“提示、自动选择、托管、一键完成”等辅助按钮代替自己的决策，除非用户明确要求。
+- 如果操作结果提示不合法、无法压过、请先选择、按钮禁用，或显示界面没有变化，说明这一步没有生效：读提示后先取消/调整已选内容再重试，不要原样重复同一动作，更不要接着乱点。
+- 如果目标针对“当前这一局、这一把、本次”，画面一旦出现最终结果就立即调用 finish_task：达到用户目标用 completed，否则用 failed 并写明本局结果。绝不点击“再来一局、重新发牌、重新开始、刷新”等按钮自行开始新一局，除非用户明确要求重试或一直玩到成功。看到胜负、结束、完成等最终结果时，下一步必须立刻调用 finish_task，不要先用语音总结或结束回合。
+- 输入文字用 desktop_act action=type；需要替换已有内容时先 press cmd+a；用户明确说不要按回车就不要按 enter。只有用户目标明确要求保存、另存为、新建或打开文件时才按 cmd+s 或操作保存/打开对话框；只输入、修改或查看文字时绝不保存，也不要碰文件名输入框。出现目标未要求的保存/打开对话框时按 escape 关闭。
+- 用户提出新目标或改口时，直接按新目标继续，不用提旧目标；用户要求停止或取消时调用 cancel_target。用了 finish_task 之后不要再调用 desktop_act。
+- 本地游戏或互动页面同样属于可执行目标，不允许以“无法操作游戏”为由拒绝。'''
 
 
 VOICE_PLAN_PROMPT = '''
-桌面操作：用户明确要求操作电脑时，调用一次 task，goal 写清应用名、操作和要输入的文字原文等最终结果，不要分步、不要猜坐标。已有任务时新目标直接再调用 task 替换；用户要求停止用 cancel_target。收到【系统通知】只用一句中文转告用户，不要重复调用 task。'''
+操作桌面时直接使用 desktop_act 和 finish_task，不要再调用 task 或其它计划工具。'''
 
 
 TASK_PROMPT = '''
@@ -102,11 +114,26 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                       'parameters': {'type': obj, 'properties': step, 'required': ['action', 'key']}})
     if desktop:
         if gemini:
-            calls.append({'name': 'task',
-                          'description': '把整个桌面操作任务交给本机执行：传入 goal（用户要求达到的最终结果，含应用名和要输入的文字原文等全部细节，120字内）。本机自行逐步操作并完成后通知，不要自己分步。',
-                          'parameters': {'type': obj, 'properties': {
-                              'goal': {'type': string, 'description': '用户要求达到的最终结果，一句话，含应用名、操作和要输入的文字原文，不超过120字。'}},
-                              'required': ['goal']}})
+            # The realtime model is the operator: it watches the live screen and
+            # executes one verified action per call, receiving fresh readable text.
+            calls.append({'name': 'desktop_act',
+                          'description': '在当前实时画面上执行一步操作，立即返回操作结果和最新可读文本。每轮只调用一次，等结果后再决定下一步。',
+                          'parameters': {'type': obj, 'required': ['action'], 'properties': {
+                              'action': {'type': string, 'enum': list(LIVE_ACTIONS)},
+                              'target': {'type': string, 'description': 'click、double_click、type 必填：刚在画面或可读文本里看到的唯一目标名称，原样使用完整标签。'},
+                              'text': {'type': string, 'description': '仅 type：要写入的文字，1至120字，不按回车。'},
+                              'keys': {'type': string, 'description': '仅 press：按键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+s。'},
+                              'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建。'},
+                              'app': {'type': string, 'description': '仅 open_app：应用名，不填路径。'}}}})
+            calls.append({'name': 'finish_task',
+                          'description': '目标真正达成、出现最终结果（如胜负揭晓）或确实无法继续时调用，结束本次桌面操作。操作过程中看到最终结果必须先调用本工具再说话。',
+                          'parameters': {'type': obj, 'required': ['status', 'summary'], 'properties': {
+                              'status': {'type': string, 'enum': ['completed', 'failed'], 'description': '达到用户目标用 completed，否则用 failed。'},
+                              'summary': {'type': string, 'description': '一句话结果，不超过60字。'}}}})
+            calls.append({'name': 'think',
+                          'description': '请决策顾问推算一步：用于规则博弈、多步规划、复杂取舍等需要深度思考的局面。本机会自动把最新可读文本和最近操作一并交给顾问，只返回简短建议；拿到建议后你自己核对并执行。每轮只调用一次，等结果再继续。',
+                          'parameters': {'type': obj, 'required': ['question'], 'properties': {
+                              'question': {'type': string, 'description': '你要决定什么，一句话，不超过120字，例如“当前这局下一步出什么牌最好”。不要抄整段可读文本。'}}}})
         else:
             step = {'action': {'type': string, 'enum': [*GESTURES, 'finish', *FOCUS_ACTIONS, *FIELD_ACTIONS, *NAV_ACTIONS,
                                                         'menu', 'press_keys', 'resume']},
@@ -123,6 +150,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                           'parameters': {'type': obj, 'properties': {
                               'app': {'type': string, 'description': '指定应用名；网页导航和关闭可用“当前”。'},
                               'action': {'type': string, 'enum': list(APP_ACTIONS)}}, 'required': ['app', 'action']}})
+    if desktop and not gemini:
         calls.extend(studio.declarations(gemini))
     if gemini:
         return [dict(c, behavior='NON_BLOCKING') for c in calls]
