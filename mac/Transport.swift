@@ -158,10 +158,17 @@ struct Query: Sendable {
     @MainActor struct Outbox {
         private var entries: [(text: String, microphone: Bool)] = []
         mutating func append(_ body: Packet) throws {
-            guard entries.count < 20,
-                  let bytes = try? JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]),
+            let microphone = LiveLink.isInput(body)
+            // Microphone frames arrive ~16/s. A momentarily slow socket must
+            // shed audio frames rather than kill a live session; control
+            // packets (setup, tool replies) keep a higher hard cap.
+            if entries.count >= 20 {
+                if microphone { return }
+                guard entries.count < 64 else { throw Problem("overload") }
+            }
+            guard let bytes = try? JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]),
                   let text = String(data: bytes, encoding: .utf8) else { throw Problem("overload") }
-            entries.append((text: text, microphone: LiveLink.isInput(body)))
+            entries.append((text: text, microphone: microphone))
         }
         mutating func take() -> String? {
             guard !entries.isEmpty else { return nil }

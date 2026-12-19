@@ -68,3 +68,10 @@
 - 过程：10:23:51 授权 TextEdit 进入 `desktop`；10:24:02 一次 `core.hint step`（模型前一步参数仍不合规，Q-12）；10:24:18.638 第 1 步 `model.native open_app 文本编辑 step=true` 正常触发，「核对桌面任务」确认框弹出（`prompt needsConsent=true`）；**0.73 秒后** 10:24:19.372 `session.halt reason=待发送数据积压，已停止共享` → `audio.interrupt queued=29760` → `core.clear id=13`、`core.page_end completed=false`。任务在确认前被整条共享被杀掉。
 - 根因（Q-14）：`mac/CorePipe.swift` 的 `outstanding < 24` 固定上限。真实会话流量约 67 条/秒（mic ~16/s + Gemini 流式音频/字幕回传每条走 `remote` ~50/s + 屏幕帧 1/s）；模型开口说话时回传 burst 直接顶穿 24 条，触发 `ended("overload")` → 文案“待发送数据积压，已停止共享”。与 `Audio.play` 的 120 秒播放队列无关（`queued=29760` 帧=1.24 秒，只是 halt 时被打断的播放残余）；本轮无 `audio.overload`。
 - 修复（本轮已改，`ebb272c` 之后）：mic/frame 作为可丢流式包，在 outstanding ≥ 24 时丢弃而不是计数；非流式包从 32 起计压，持续 > 4 秒或到 256 条才判 overload，并写入 `core.overload`（outstanding/kind/seconds）。88 项离线测试通过。
+
+## 第四次实测（10:30:39–10:31:39，Q-15 修复验证中 + 第 2 步仍被拒，已加 why 诊断）
+
+- 日志：`T04-attempt4.trace.jsonl`（54 行，含 2 次共享）。
+- **10:30:39 会话**：`desktop` + TextEdit 授权成功，`audio.open vp=true channels=7`；10:30:50 用户开口（`core.interrupt`）；10:31:06 `session.halt reason=待发送数据积压，已停止共享` + `audio.interrupt queued=32640`；**无 `core.overload`**（新 CorePipe 未触发），说明来自另一处同名 `overload`：`mac/Transport.swift` `LiveLink.Outbox` 的 `entries.count < 20` 上限——用来限制发送到 Gemini 的队列，把 ~16 条/秒的 mic 帧也计入，模型说话期间（10:30:56–10:31:04 字幕）发送队列到 20 条即抛 `Problem("overload")` 杀会话 → 记为 **Q-15，已修复**。
+- **10:31:22 会话**：重新授权 TextEdit；10:31:33 `model.native open_app TextEdit step=true` → 确认 → 10:31:38 `ui.finish posted focused`、`core.page_ready`；**0.96 秒后（10:31:39.230）** 引擎拒绝第 2 步：`core.page_end completed=false`、`连续操作已停止`、`core.hint code=step`、`操作请求 · 请求被拒绝`、`notice 已停止连续操作，请核对画面后再发指令`；无 `model.capture`、无写入。**Q-12 复现**；本轮已为 `Engine.reject`/`step` 加 `why` 诊断（列出参数字段名与期望字段名，不含值），下次可直接从 `core.hint.why` 看到具体违规项。
+- 截图对应 10:31:38–39 这次：第 1 步「打开 · TextEdit」全流程成功，第 2 步刚要开始即被拒。

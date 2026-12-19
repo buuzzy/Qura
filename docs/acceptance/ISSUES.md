@@ -131,7 +131,7 @@
   - Gemini 在多步任务中容易在后续步骤继续携带 `goal`、或把目标/动作写成其它字段，一次不合规就使整项任务终止（过于严格且无重试机会）。
   - 验收日志只在 `model.capture` 阶段记录，被拒调用无任何字段摘要，无法诊断具体违规项。
 - **预期改法**：
-  1. 日志：在 `Engine.reject`/`step` 拒绝时记录被拒 `name`、`action` 与参数键集合（不记录敏感文本），包括 `reason`（如 `goal_not_allowed`/`stale_key`/`bad_field`）与当前 `step.index/key`，归档后可直接定位。
+  1. 日志：在 `Engine.reject`/`step` 拒绝时记录被拒 `name`、`action` 与参数键集合（不记录敏感文本），包括 `reason`（如 `goal_not_allowed`/`stale_key`/`bad_field`）与当前 `step.index/key`，归档后可直接定位。**（已实施：`reject(..., why=...)`，`hint` 带 `why`；`Controller.traceEvent` 记入 `core.hint.why`，含 `fields:...;want:...` 等符号原因。）**
   2. 容错：对后续步骤误带 `goal`（内容与任务 goal 相同）做忽略而非直接整任务失败；`key` 允许仅一次 N-1 容错或明确回传 `invalid_arguments` 让模型在同一任务内纠正一次，而不是 `abandon()`。
   3. Prompt：在 STEP_PROMPT 用更强约束/示例强调“后续步骤仅 `{action,key,target,text}`，不带 goal/app”。
 - **验收标准**：type_text 第 2 步能被正常接受并生成 `model.capture`；若模型真发错参数，日志能给出具体违规字段；不因可纠正的小错终止整个任务。
@@ -153,6 +153,15 @@
 - **背景原因**：`mac/CorePipe.swift:68` `guard outstanding < 24 else { stop(); ended("overload"); return }` 是早期单请求-回执时代的保护，不适合现在持续流式链路：mic 约 16 条/秒、Gemini 流式音频/字幕每条经 `remote` 回传约 50 条/秒、屏幕帧 1 条/秒，合计约 67 条/秒；模型说话时瞬间 burst 顶到 24 即触发 `Problem("overload")`，文案映射为“待发送数据积压，已停止共享”。UI 上的“确认框弹出=成功”与 0.7 秒后的积压提示因此完全矛盾。
 - **预期改法（已实施）**：`mic`/`frame` 视为可丢流式包，outstanding ≥ 24 时直接丢弃；非流式包从 32 条开始计时，持续超过 4 秒或达 256 条才停止会话，并写 `core.overload` 日志（outstanding/kind/seconds）便于事后判定。
 - **验收标准**：模型说话 burst 期间不再出现“待发送数据积压，已停止共享”；若 core 真卡死 > 4 秒仍会安全停止并有日志；重测 T04 能顺利走到写入步骤。
+
+## Q-15 【已修复·待重测】第二处“待发送数据积压，已停止共享”：LiveLink.Outbox 20 条上限误杀
+
+- **来源**：T04 第四次实测（`T04-attempt4.trace.jsonl`，10:31:06）
+- **优先级**：最高（用户说话+模型回话期间即触发停共享）
+- **现象与日志**：`session.halt reason=待发送数据积压，已停止共享` + `audio.interrupt queued=32640`，无 `core.overload`、无 `audio.overload`、无 `core.fault`；用户 10:30:50 开口后约 16 秒发生。日志只有一处没记录的 overload 来源：`mac/Transport.swift:163` `LiveLink.Outbox.append`，`guard entries.count < 20 ... else throw Problem("overload")`。
+- **背景原因**：Outbox 是发给 Gemini 的发送队列（串行 `ws.send`），上限 20 条。mic 帧约 16 条/秒也占位；模型说话/网络波动时发送短暂跟不上，1.2 秒的 mic 就能顶满 20 条，直接把共享 halt，文案与 CorePipe 的“积压”相同。
+- **预期改法（已实施）**：`Outbox.append` 区分 mic 帧与控制包：`entries.count >= 20` 时 mic 帧直接丢弃（丢一帧语音可接受）；控制包上限提高到 64，只有控制包也堆到 64 才报 overload。
+- **验收标准**：用户说话/模型回话并发期间不再出现“待发送数据积压，已停止共享”；`MacChecks` 覆盖 mic 丢帧与控制包 64 上限。
 
 ## 修复顺序建议（待全部用例跑完后）
 

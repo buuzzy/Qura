@@ -471,7 +471,9 @@ import AppKit
         case "caption":
             Trace.log("model.caption", ["reply": packet["reply"] ?? 0, "delta": packet["delta"] ?? ""])
         case "hint":
-            Trace.log("core.hint", ["code": packet["code"] ?? ""])
+            var fields: [String: Any] = ["code": packet["code"] ?? ""]
+            if let why = packet["why"] as? String { fields["why"] = why }
+            Trace.log("core.hint", fields)
         case "fault":
             Trace.log("core.fault", ["code": packet["code"] ?? ""])
         case "interrupt", "turn_cancelled":

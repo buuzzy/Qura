@@ -109,8 +109,12 @@ class Engine:
             out += self.reply(job.call, status, False)
         return out
 
-    def reject(self, call=None, code='bad_tool', status='rejected'):
-        return self.abandon() + [event('hint', code=code)] + self.reply(call, status, False)
+    def reject(self, call=None, code='bad_tool', status='rejected', why=None):
+        hint = event('hint', code=code)
+        if why:
+            # Field names and symbolic reasons only: never argument values.
+            hint['why'] = why
+        return self.abandon() + [hint] + self.reply(call, status, False)
 
     def locate(self, text, action, compare=False, call=None, destination=None, step=None):
         # Ordinary requests still use the one-action-per-recognized-turn fence.
@@ -152,25 +156,28 @@ class Engine:
         desktop = call[1] == 'desktop_step'
         enabled = self.codec.desktop if desktop else self.codec.page
         if not enabled or self.pending or not isinstance(args, dict):
-            return self.reject(call, 'step')
+            why = 'disabled' if not enabled else ('busy' if self.pending else 'not_object')
+            return self.reject(call, 'step', why=why)
         action, key = args.get('action'), args.get('key')
         task = self.page_task
         first = key == 'start'
         if first:
             if task or self.last_voice_turn == self.codec.turn:
-                return self.reject(call, 'step')
+                return self.reject(call, 'step', why='restart')
             try:
                 goal = target_text(args.get('goal'))
             except ValueError:
-                return self.reject(call, 'bad_target')
+                return self.reject(call, 'bad_target', why='goal')
             if len(goal) > 40 or SENSITIVE.search(normalized(goal)):
-                return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target')
+                return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target',
+                                   why='goal_text')
             task = PageTask(goal)
         # Actual speech starts revoke tasks in remote(); a Gemini model turn
         # boundary without VAD does not necessarily mean the user spoke.
-        elif (not task or not isinstance(key, str) or key != task.key or
-              (task.parent and task.parent == self.codec.response_id)):
-            return self.reject(call, 'step')
+        elif not task:
+            return self.reject(call, 'step', why='no_task')
+        elif not isinstance(key, str) or key != task.key or (task.parent and task.parent == self.codec.response_id):
+            return self.reject(call, 'step', why='key')
         elif action == 'finish' and set(args) == {'action', 'key'}:
             self.page_task = None
             self.last_voice_turn = self.codec.turn
@@ -189,16 +196,25 @@ class Engine:
             fields.add('window')
         if ((desktop and first and not focus) or not (native or entry or action in GESTURES) or
                 set(args) != fields or len(task.calls) >= MAX_STEPS):
-            return self.reject(call, 'step', 'invalid_arguments')
+            if len(task.calls) >= MAX_STEPS:
+                why = 'steps'
+            elif desktop and first and not focus:
+                why = 'first_native'
+            elif not (native or entry or action in GESTURES):
+                why = 'action'
+            else:
+                why = ('fields:' + ','.join(sorted(str(k) for k in args)) +
+                       ';want:' + ','.join(sorted(fields)))
+            return self.reject(call, 'step', 'invalid_arguments', why=why)
         if native and (not isinstance(args['app'], str) or not re.fullmatch(r'[\w -]{1,64}', args['app'])
                        or not args['app'].strip() or args['app'].strip() == '当前'):
-            return self.reject(call, 'step', 'invalid_arguments')
+            return self.reject(call, 'step', 'invalid_arguments', why='app')
         if entry or action == 'select_window':
             value = args['text' if entry else 'window']
             if not plain_input(value) or (not entry and not 2 <= len(value) <= 64):
-                return self.reject(call, 'sensitive')
+                return self.reject(call, 'sensitive', why='input')
             if entry and isinstance(args['target'], str) and normalized(value) in normalized(args['target']):
-                return self.reject(call, 'bad_target')
+                return self.reject(call, 'bad_target', why='text_in_target')
         # Repeating an action can undo a selection. Scrolling is different:
         # the content under the same point can have changed.
         if task.history and action not in ('scroll_up', 'scroll_down'):
@@ -206,7 +222,7 @@ class Engine:
             label = args['app' if native else 'target']
             if (action != 'select_window' and (action == previous['action'] or (focus and previous['action'] in FOCUS_ACTIONS))
                     and isinstance(label, str) and normalized(label.strip()) == normalized(task.last_target)):
-                return self.reject(call, 'step')
+                return self.reject(call, 'step', why='repeat')
         self.last_voice_turn = self.codec.turn
         task.key, task.parent = None, self.codec.response_id
         task.calls.append(call[0])

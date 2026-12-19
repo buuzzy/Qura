@@ -126,10 +126,16 @@ private struct CheckFailure: Error {
             retained.append(body["audio"] as? String ?? "gemini")
         }
         try check(retained == ["AA==", "AQ==", "gemini"], "barge-in retains only microphone FIFO")
-        for _ in 0..<20 { try outbox.append(["type": "response.create"]) }
+        for _ in 0..<64 { try outbox.append(["type": "response.create"]) }
         try mustFail("outbox limit") { try outbox.append(["type": "response.create"]) }
         outbox.discardBufferedNonAudio()
         try check(outbox.take() == nil, "empty outbox")
+        var pressured = LiveLink.Outbox()
+        for _ in 0..<20 { try pressured.append(["type": "response.create"]) }
+        try pressured.append(["type": "input_audio_buffer.append", "audio": "AA=="])
+        var kept = 0
+        while pressured.take() != nil { kept += 1 }
+        try check(kept == 20, "microphone shed under pressure")
         for unsafe in ["删除", "确认订单", "ＰＡＹ", "p\u{202e}ay", "A\nB"] {
             try check(!ClickGuard.eligible(unsafe), "sensitive label")
         }
