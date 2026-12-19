@@ -118,6 +118,7 @@ struct Problem: Error {
         case "ambiguousControl": return "窗口中有多个同名控件，请说明具体位置。未执行操作。"
         case "control": return "无法复核该控件，未执行操作"
         case "menuItem": return "找不到可用的原生命令，请手动操作"
+        case "key": return "按键不可用，未执行"
         case "notReady": return "Qura 还没准备好，请稍后再试或重新打开"
         case "cancelled": return "已取消"
         case "capture": return "未能采集主屏，请检查屏幕录制权限后重开"

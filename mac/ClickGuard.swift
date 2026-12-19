@@ -58,14 +58,15 @@ struct Desktop {
         return item
     }
     func foregroundSurface(on display: DisplayMap) throws -> Surface {
-        guard let front, let surface = stack.first(where: { $0.layer == 0 && $0.pid == front }),
-              surface.frame.intersects(display.quartz) else { throw Problem("focus") }
+        guard let front else { throw Problem("focus") }
+        let own = stack.filter { $0.pid == front && $0.layer >= 0 && $0.layer <= 25 && $0.frame.intersects(display.quartz) }
+        guard let surface = own.first(where: { $0.layer == 0 }) ?? own.first else { throw Problem("focus") }
         return surface
     }
     func uncovered(_ area: CGRect) throws -> Surface {
         let top = stack.first(where: { $0.frame.intersects(area) })
         guard let front, !area.isEmpty, let top,
-              top.pid == front, top.layer == 0, top.frame.contains(area) else {
+              top.pid == front, top.layer >= 0, top.layer <= 25, top.frame.contains(area) else {
             Trace.log("guard.blocked", [
                 "area": NSStringFromRect(area),
                 "front": Int(front ?? 0),

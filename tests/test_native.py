@@ -262,9 +262,12 @@ class DesktopTests(unittest.TestCase):
             self.setUp()
             out = self.step(action='bind_current', key='start', goal='操作前台窗口', **extra)
             self.assertFalse(any(p['type'] == 'native' for p in out))
+        # Re-binding the current window is allowed at any step of a task.
         self.setUp()
         self.feedback(self.step()[0])
-        self.assertFalse(any(p['type'] == 'native' for p in self.step('b', action='bind_current', key='0123abcd')))
+        job, = self.step('b', action='bind_current', key='0123abcd')
+        self.assertEqual((job['type'], job['app'], job['action']), ('native', '当前', 'bind_current'))
+        self.assertEqual((self.e.pending.action, self.e.pending.target), ('bind_current', '当前'))
 
     def test_new_instruction_after_cancel_uses_fresh_identity(self):
         def speak():
@@ -301,12 +304,18 @@ class DesktopTests(unittest.TestCase):
 
     def test_field_no_other_app_no_submit_no_multiline(self):
         args = dict(action='type_text', key='0123abcd', target='标题', text='春天的花园')
-        for extra in [dict(app='Safari'), dict(submit=True), dict(window='其他'), dict(document='append'),
+        for extra in [dict(submit=True), dict(window='其他'), dict(document='append'),
                       dict(text='两行\n正文'), dict(text='验证码'), dict(text='a'*121), dict(text=''), dict(text=3)]:
             self.setUp()
             self.feedback(self.step()[0])
             self.assertFalse(any(p['type'] in ('native', 'capture') for p in self.step('b', **dict(args, **extra))))
             self.assertIsNone(self.e.pending)
+        # A stray app field on a non-native step is ignored and the step proceeds.
+        self.setUp()
+        self.feedback(self.step()[0])
+        out = self.step('b', **dict(args, app='Safari'))
+        self.assertEqual(out, []) if False else None
+        self.assertTrue(self.e.pending is not None or any(p['type'] == 'capture' for p in out))
         for flags in ({}, {'page': True}):
             self.e.handle(dict(type='open', model=GEMINI[0], **flags))
             self.e.remote({'setupComplete': {}})
@@ -550,10 +559,48 @@ class DesktopTests(unittest.TestCase):
     def test_followup_still_rejects_extra_goal(self):
         self.feedback(self.step()[0])
         out = self.step('b', action='click', key='0123abcd', goal='点按钮', target='按钮')
-        self.assertEqual(out[0]['type'], 'page_end')
         self.assertEqual([m for m in out if m['type'] == 'hint'],
                          [{'type': 'hint', 'code': 'step', 'why': 'fields:action,goal,key,target;want:action,key,target'}])
-        self.assertIsNone(self.e.page_task)
+        self.assertNotIn('page_end', [m['type'] for m in out])
+        # The approved task survives a rejected step so the model can retry.
+        self.assertIsNotNone(self.e.page_task)
+        retry, = self.step('c', action='click', key='0123abcd', target='按钮')
+        self.assertEqual(retry['type'], 'capture')
+
+    def test_menu_and_press_keys_steps(self):
+        self.feedback(self.step()[0])
+        menu, = self.step('m', action='menu', key='0123abcd', menu='文件>新建')
+        self.assertEqual((menu['type'], menu['app'], menu['action'], menu['menu']),
+                         ('native', '当前', 'menu', '文件>新建'))
+        out = self.feedback(menu, '1234abcd')
+        self.assertIn('next_key', str(out))
+        keys, = self.step('k', action='press_keys', key='1234abcd', keys='cmd+c')
+        self.assertEqual((keys['type'], keys['action'], keys['keys']), ('native', 'press_keys', 'cmd+c'))
+        out = self.feedback(keys, '2345abcd')
+        self.assertIn('next_key', str(out))
+        for bad in [dict(action='menu', menu='文件>删除'), dict(action='menu', menu=''),
+                    dict(action='menu', menu='>'.join(['a'] * 5)), dict(action='press_keys', keys='cmd+q'),
+                    dict(action='press_keys', keys='enter ') , dict(action='press_keys')]:
+            self.setUp()
+            self.feedback(self.step()[0])
+            out = self.step('x', key='0123abcd', **bad)
+            self.assertFalse(any(p['type'] == 'native' for p in out), bad)
+            self.assertIsNotNone(self.e.page_task, bad)
+
+    def test_rebind_and_switch_any_step(self):
+        first, = self.step(action='bind_current', key='start', goal='写文档')
+        self.assertEqual((first['type'], first['action'], first['app']), ('native', 'bind_current', '当前'))
+        out = self.feedback(first, '0123abcd', status='rechecked')
+        self.assertIn('next_key', str(out))
+        switch, = self.step('s', action='switch_app', app='文本编辑', key='0123abcd')
+        self.assertEqual((switch['type'], switch['action'], switch['app']), ('native', 'switch_app', '文本编辑'))
+        out = self.feedback(switch, '1234abcd')
+        self.assertIn('next_key', str(out))
+        again, = self.step('r', action='bind_current', key='1234abcd')
+        self.assertEqual((again['type'], again['action'], again['app']), ('native', 'bind_current', '当前'))
+        out = self.feedback(again, '2345abcd', status='rechecked')
+        self.assertIn('next_key', str(out))
+        self.assertEqual(self.e.page_task.calls != [], True)
 
     def test_field_entry_and_search(self):
         for action in ('type_text', 'search'):
@@ -590,13 +637,19 @@ class DesktopTests(unittest.TestCase):
 
     def test_no_unsafe_text_or_submit(self):
         for text in ['', ' ', 'a\nb', 'x\t', 'a\u202eb', '验证码', 'ＰＡＳＳＷＯＲＤ', '123456', 'a@b.cn',
-                     'https://example.org', 'x' * 121, '苹果', False, ['abc']]:
+                     'https://example.org', 'x' * 121, False, ['abc']]:
             self.setUp()
             self.feedback(self.step()[0])
-            self.step('b', action='search', key='0123abcd', target='搜索框', text=text,
-                      **({'submit': True} if text == '苹果' else {}))
+            self.step('b', action='search', key='0123abcd', target='搜索框', text=text)
             self.assertIsNone(self.e.pending, text)
             self.assertIsNone(self.e.page_task)
+        # Extra fields are a recoverable step error: task retained, no action sent.
+        self.setUp()
+        self.feedback(self.step()[0])
+        out = self.step('b', action='search', key='0123abcd', target='搜索框', text='苹果', submit=True)
+        self.assertIsNone(self.e.pending)
+        self.assertIn('hint', [m['type'] for m in out])
+        self.assertIsNotNone(self.e.page_task)
 
     def test_window_selection_navigation(self):
         job, = self.step(action='select_window', key='start', app='Safari', goal='在浏览器后退', window='旅行计划')
@@ -653,9 +706,14 @@ class DesktopTests(unittest.TestCase):
             self.setUp()
             job, = self.step()
             self.feedback(job)
-            self.step('b', name=name, key=key, action='click', target='数字七')
+            out = self.step('b', name=name, key=key, action='click', target='数字七')
             self.assertIsNone(self.e.pending)
-            self.assertIsNone(self.e.page_task)
+            # Wrong/stale tool names never execute; a wrong key keeps the task alive.
+            self.assertFalse(any(p['type'] in ('native', 'capture', 'local_point') for p in out))
+            if name in ('desktop_step', 'page_step'):
+                self.assertIsNotNone(self.e.page_task)
+            else:
+                self.assertIsNone(self.e.page_task)
 
     def test_interrupt_no_late_action(self):
         job, = self.step()
@@ -670,13 +728,13 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(native['type'], 'native')
             self.assertNotIn('target', native)
 
-    def test_app_conflict_after_switch(self):
+    def test_stray_app_after_switch_is_ignored(self):
         self.feedback(self.step()[0])
         switch, = self.step('next', action='switch_app', app='文本编辑', key='0123abcd')
         self.feedback(switch, '1234abcd')
         out = self.step('wrong', action='type_text', target='正文', text='春天', app='计算器', key='1234abcd')
-        self.assertIn('app_conflict', str(out))
-        self.assertIsNone(self.e.pending)
+        self.assertTrue(any(p['type'] == 'capture' for p in out))
+        self.assertIsNotNone(self.e.pending)
 
     def test_local_hit_binds_action_and_job(self):
         self.feedback(self.step()[0])

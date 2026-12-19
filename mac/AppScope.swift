@@ -251,18 +251,14 @@ struct AppScope {
     func validate() throws {
         guard entry.matches(focus.app), surface.pid == focus.pid,
               try latestSurface() == surface,
-              Access.read(focus.window, "AXMinimized") as? Bool == false,
+              Access.read(focus.window, "AXMinimized") as? Bool != true,
               let windows = Access.read(focus.root, "AXWindows") as? [AXUIElement], windows.count <= 12
         else { throw Problem("focus") }
-        var count = 0
-        for item in windows {
-            AXUIElementSetMessagingTimeout(item, 0.08)
-            guard let role = Access.read(item, "AXSubrole") as? String else { throw Problem("focus") }
-            if role == "AXStandardWindow" { count += 1 }
-        }
-        guard (count == 1 || (explicitWindow && count > 0)),
-              Access.read(focus.window, "AXSubrole") as? String == "AXStandardWindow",
-              windows.contains(where: { CFEqual($0, focus.window) }) else { throw Problem("windowChoice") }
+        // Dialog, sheet and panel windows are first-class surfaces; only the
+        // exact frontmost window of the bound app matters now.
+        let listed = windows.contains { CFEqual($0, focus.window) }
+        let focused = Access.element(focus.root, "AXFocusedWindow").map { CFEqual($0, focus.window) } ?? false
+        guard listed || focused || explicitWindow else { throw Problem("windowChoice") }
     }
     func stableSamples(in viewport: CGRect) -> [Spot] {
         let area = surface.frame.intersection(viewport).insetBy(dx: 52, dy: 52)
@@ -295,16 +291,6 @@ struct AppScope {
             } catch is CancellationError { throw CancellationError() }
             catch { reason = problemCode(error) == "windowChoice" ? "windowChoice" : "focus" }
             try await Task.sleep(nanoseconds: 150_000_000)
-        }
-        if let app = NSWorkspace.shared.frontmostApplication, entry.matches(app) {
-            let root = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(root, 0.12)
-            if let window = Access.element(root, "AXFocusedWindow"),
-               Access.read(window, "AXModal") as? Bool == true ||
-               ["AXDialog", "AXSystemDialog"].contains(Access.read(window, "AXSubrole") as? String ?? "") ||
-               !(Access.read(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty {
-                throw Problem("startupPanel")
-            }
         }
         throw Problem(reason)
     }

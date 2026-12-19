@@ -171,6 +171,8 @@ struct PointerPlan {
         var nativeStep: PageStep?
         var choice: WindowChoice?
         var navigation: WindowCommand?
+        var menu: MenuCommand?
+        var keys: KeyCommand?
         var field: ClickGuard.Control?
         var step: PageStep? { plan?.step ?? nativeStep }
         var activating = false
@@ -277,6 +279,16 @@ struct PointerPlan {
         do {
             let latest = try binding.latestSurface()
             if latest != binding.surface {
+                // A new window of the same app (new document, dialog, sheet)
+                // becomes the working surface automatically.
+                if !binding.background, let map = try? DisplayMap.primary(),
+                   let fresh = try? DesktopFocus(entry: binding.entry, display: map),
+                   (try? fresh.validate()) != nil {
+                    self.binding = fresh
+                    controlsForNextStep = nil
+                    needsGeometryRefresh = true
+                    return true
+                }
                 guard job == nil || job?.awaitingFeedback == true,
                       scope.allowsTask(binding.entry), pageRun?.previous != nil else { throw Problem("focus") }
                 self.binding = try binding.updatingGeometry(to: latest)
@@ -496,6 +508,20 @@ struct PointerPlan {
     }
 
     // Grant only from a live button bound to this job, never on discovery.
+    /// Follow the bound app's new frontmost window (dialog, sheet or new
+    /// document) within the task; other apps or missing focus still fail.
+    private func syncBinding(_ map: DisplayMap) throws {
+        guard let binding else { return }
+        do { try binding.validate() }
+        catch {
+            guard !binding.background, let front = NSWorkspace.shared.frontmostApplication,
+                  binding.entry.matches(front),
+                  let fresh = try? DesktopFocus(entry: binding.entry, display: map),
+                  (try? fresh.validate()) != nil else { throw error }
+            self.binding = fresh
+            controlsForNextStep = nil
+        }
+    }
     private func reviewApp(_ current: Job, entry: AppScope.Entry, text: String, until: TimeInterval,
                            execute: @escaping @MainActor () -> Void) throws {
         let fresh = !scope.entries.contains { $0.url == entry.url && $0.id == entry.id }
@@ -662,11 +688,13 @@ struct PointerPlan {
                 let background = action == "bind_background"
                 let inspecting = action == "bind_current" || background
                 let navigating = ["go_back", "go_forward"].contains(action)
-                guard prefs.allowClick, inspecting || selecting || navigating || ["open_app", "switch_app", "restore_window"].contains(action),
+                let menuAction = action == "menu"
+                let keyAction = action == "press_keys"
+                guard prefs.allowClick, inspecting || selecting || navigating || menuAction || keyAction || ["open_app", "switch_app", "restore_window"].contains(action),
                       (packet["window"] != nil) == selecting, packet["control"] == nil,
                       let body = packet["step"] as? Packet, let step = PageStep(body),
                       ClickGuard.eligible(step.goal), ClickGuard.eligible(name),
-                      action == "bind_current" ? (step.index == 1 && name == "当前") : (name != "当前" || navigating)
+                      action == "bind_current" ? name == "当前" : (name != "当前" || navigating || menuAction || keyAction)
                 else { throw Problem("step") }
                 controlsForNextStep = nil
                 let entry = try scope.candidate(name)
@@ -675,10 +703,12 @@ struct PointerPlan {
                     reset()
                     pageRun = PageRun(goal: step.goal, call: call, response: response, time: now(), desktop: true)
                 } else {
+                    let switching = ["open_app", "switch_app", "restore_window", "bind_current", "select_window"].contains(action)
                     guard var run = pageRun, let binding,
-                          selecting || (binding.background && action == "switch_app") || ((binding.entry.id == entry.id) == navigating),
+                          switching || menuAction || keyAction || (navigating && binding.entry.id == entry.id) ||
+                          (binding.background && action == "switch_app"),
                           run.consume(step, call: call, response: response, time: now()) else { throw Problem("step") }
-                    try binding.validate()
+                    try syncBinding(sharing.map)
                     pageRun = run
                 }
                 try budget.claim(call)
@@ -686,7 +716,18 @@ struct PointerPlan {
                 current.nativeStep = step; current.source = sharing; current.reviewing = true; job = current
                 var title = AppScope.commands[action] ?? "选择窗口"
                 var context = ""
-                if background {
+                if menuAction {
+                    guard let raw = packet["menu"] as? String, let active = self.binding else { throw Problem("step") }
+                    let path = raw.split(separator: ">").map { $0.trimmingCharacters(in: .whitespaces) }
+                    current.menu = try MenuCommand(path: path, focus: active.focus)
+                    title = "菜单操作"
+                    context = " · " + raw
+                } else if keyAction {
+                    guard let raw = packet["keys"] as? String, let combo = KeyCommand.combo(raw), let active = self.binding else { throw Problem("step") }
+                    current.keys = KeyCommand(combo: combo, focus: active.focus)
+                    title = "按键操作"
+                    context = " · " + raw
+                } else if background {
                     current.currentWindow = try DesktopFocus(background: entry, display: sharing.map)
                     title = "后台绑定 · 不切换前台"
                 } else if inspecting {
@@ -778,7 +819,8 @@ struct PointerPlan {
                 guard now() < until else { throw Problem("stale") }
                 guard self.checkWaitingWindow() else { return }
                 if action == "bind_current" || action == "bind_background" {
-                    guard let pinned = current.currentWindow, self.binding == nil || pinned.background,
+                    guard let pinned = current.currentWindow,
+                          self.binding == nil || pinned.background || action == "bind_current",
                           self.scope.entries.contains(where: { $0.matches(pinned.focus.app) }) else { throw Problem("appScope") }
                     try pinned.validate(); try self.check(current)
                     self.binding = pinned
@@ -789,7 +831,11 @@ struct PointerPlan {
                 self.record(current, .native)
                 current.activating = ["switch_app", "open_app", "restore_window", "select_window"].contains(action)
                 current.source?.stream.reserve()
-                if let choice = current.choice {
+                if let menu = current.menu {
+                    try await menu.perform(deadline: until) { try self.check(current); current.posted = true }
+                } else if let keys = current.keys {
+                    try await keys.perform(deadline: until) { try self.check(current); current.posted = true }
+                } else if let choice = current.choice {
                     try choice.raise(until: until) { try self.check(current); current.posted = true }
                 } else if let command {
                     try await command.perform(deadline: until) {
@@ -858,6 +904,7 @@ struct PointerPlan {
                 }
                 if let step = plan.step {
                     guard step.index > 1, let binding else { throw Problem("step") }
+                    try syncBinding(sharing.map)
                     try binding.validate()
                 }
             }
@@ -1302,7 +1349,7 @@ struct PointerPlan {
         if current.step == nil { try await Task.sleep(nanoseconds: 120_000_000) }
         else { await Task.yield() }
         try check(current)
-        try binding?.validate()
+        try syncBinding(source.map)
         if let binding, binding.background, current.filter == nil {
             // Bind, resume or refresh without an action. Never change scope mid-comparison.
             guard before == nil else { throw Problem("feedback") }
@@ -1319,13 +1366,13 @@ struct PointerPlan {
             // must still belong to the approved AX window and capture scope.
             let limit = now() + 1.65
             for (attempt, ms) in [70, 100, 150, 210, 260, 300, 300, 300].enumerated() {
-                try check(current); try binding?.validate()
+                try check(current); try syncBinding(source.map)
                 let samples = binding?.stableSamples(in: after.viewport) ?? []
                 let address = try current.navigation?.changedAddress()
                 try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
                 try check(current)
                 let settled = try await source.capture(detail: true, isolated: isolated)
-                try check(current); try binding?.validate()
+                try check(current); try syncBinding(source.map)
                 observation = "unknown"
                 let stable = spots.allSatisfy { after.agrees(with: settled, at: $0) }
                 let windowStable = !samples.isEmpty && samples.allSatisfy { after.agrees(with: settled, at: $0) }
@@ -1371,7 +1418,7 @@ struct PointerPlan {
             nextIndex = try await NativeTarget.index(in: binding, viewport: after.viewport,
                                                      until: min(now() + 0.35, after.taken + 1.1),
                                                      prior: current.priorIndex)
-            try check(current); try binding.validate()
+            try check(current); try syncBinding(source.map)
         }
         if current.refreshing, observation != "refreshed" { throw Problem("stale") }
         let status = current.refreshing ? "not_executed" : (current.inspecting ? "rechecked" : "posted")
@@ -1379,7 +1426,7 @@ struct PointerPlan {
         if current.callID != nil {
             report["frame"] = try await after.jpeg(detail: false)
             try check(current); try source.validate()
-            try binding?.validate()
+            try syncBinding(source.map)
             if observation == "entered" {
                 // Encoding suspends. A user edit or window change invalidates the
                 // receipt for any field.

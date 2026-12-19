@@ -16,13 +16,13 @@ from time import monotonic
 if __package__:
     from .compatible import ChatCodec
     from .ground import Grounding, InvalidPoint, parse, request, target_text
-    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
 else:
     # The host starts Python in isolated mode (-I) and does not rely on the cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compatible import ChatCodec
     from ground import Grounding, InvalidPoint, parse, request, target_text
-    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
 
 if __package__:
     from . import studio
@@ -61,6 +61,18 @@ def plain_input(value):
     return not SENSITIVE.search(text) and not re.search(
         r'@|[/\\]|[<>`$;|&]|^[-=+]|\.[a-z]{2,}\b|\d[\d -]{3,}\d|[a-z0-9_-]{20,}|'
         r'token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:', text)
+
+
+def valid_keys(value):
+    return isinstance(value, str) and value in KEY_COMBOS
+
+
+def valid_menu(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 120 or not value.isprintable() or value != value.strip():
+        return False
+    parts = value.split('>')
+    return (1 <= len(parts) <= 4 and all(1 <= len(p.strip()) <= 40 and p == p.strip() and
+                                         not SENSITIVE.search(normalized(p)) for p in parts))
 
 
 # Native v2 rows carry filtered names and state, never raw values or OS identifiers.
@@ -253,11 +265,15 @@ class Engine:
             out += self.reply(job.call, status, False)
         return out
 
-    def reject(self, call=None, code='bad_tool', status='rejected', why=None):
+    def reject(self, call=None, code='bad_tool', status='rejected', why=None, keep=False):
         hint = event('hint', code=code)
         if why:
             # Field names and symbolic reasons only: never argument values.
             hint['why'] = why
+        if keep and self.page_task is not None and self.pending is None:
+            # A recoverable step error must not tear down an approved task:
+            # keep the task and its current key so the model can retry.
+            return [hint] + self.reply(call, status, False)
         return self.abandon() + [hint] + self.reply(call, status, False)
 
     def locate(self, text, action, compare=False, call=None, destination=None, step=None):
@@ -310,7 +326,7 @@ class Engine:
                 return self.reply(call, 'stale', False)
         if not enabled or self.pending or not isinstance(args, dict):
             why = 'disabled' if not enabled else ('busy' if self.pending else 'not_object')
-            return self.reject(call, 'step', why=why)
+            return self.reject(call, 'step', why=why, keep=bool(self.page_task))
         action, key = args.get('action'), args.get('key')
         task = self.page_task
         if task and task.paused:
@@ -329,7 +345,7 @@ class Engine:
         first = key == 'start'
         if first:
             if task or self.last_voice_turn == self.codec.turn:
-                return self.reject(call, 'step', why='restart')
+                return self.reject(call, 'step', why='restart', keep=bool(task))
             try:
                 goal = target_text(args.get('goal'))
             except ValueError:
@@ -344,30 +360,34 @@ class Engine:
         elif not task:
             return self.reject(call, 'step', why='no_task')
         elif not isinstance(key, str) or key != task.key or (not queued and task.parent and task.parent == self.codec.response_id):
-            return self.reject(call, 'step', why='key')
+            return self.reject(call, 'step', why='key', keep=True)
         elif action == 'finish' and set(args) == {'action', 'key'}:
             self.retired_keys.extend(task.keys)
             self.page_task = None
             self.last_voice_turn = self.codec.turn
             return [event('page_end', completed=True)] + self.reply(call, 'finished', True)
         focus = desktop and action in FOCUS_ACTIONS
-        native = focus or (desktop and action in NAV_ACTIONS)
+        nav = desktop and action in NAV_ACTIONS
+        menu = desktop and action == 'menu'
+        keys = desktop and action == 'press_keys'
+        native = focus or nav or menu or keys
         entry = desktop and action in FIELD_ACTIONS
-        # Strip only semantically redundant fields. A different app is never a hint.
-        if desktop and not first and not native and 'app' in args:
-            if not isinstance(args['app'], str) or args['app'].strip().casefold() != task.bound_app.casefold():
-                return self.reject(call, 'step', 'invalid_arguments', why='app_conflict')
+        # The bound app is fixed by native actions; a stray app on other steps
+        # is redundant metadata, never a reason to end the task.
+        if desktop and not first and not focus and not nav and 'app' in args:
             args = {k: v for k, v in args.items() if k != 'app'}
         if first and focus and action != 'select_window' and isinstance(args.get('target'), str):
             extra = args['target'].strip().casefold()
             if isinstance(args.get('app'), str) and extra in ('', args['app'].strip().casefold()):
                 args = {k: v for k, v in args.items() if k != 'target'}
         current = desktop and action == 'bind_current'
-        if current and not first:
-            return self.reject(call, 'step', 'invalid_arguments', why='current')
         fields = {'action', 'key'}
-        if not current:
-            fields.add('app' if native else 'target')
+        if not current and not menu and not keys:
+            fields.add('app' if (focus or nav) else 'target')
+        if menu:
+            fields.add('menu')
+        if keys:
+            fields.add('keys')
         indexed = None
         node = None
         if 'control' in args:
@@ -408,29 +428,40 @@ class Engine:
             else:
                 why = ('fields:' + ','.join(sorted(str(k) for k in args)) +
                        ';want:' + ','.join(sorted(fields)))
-            return self.reject(call, 'step', 'invalid_arguments', why=why)
-        if native and not current and (not isinstance(args['app'], str) or not re.fullmatch(r'[\w -]{1,64}', args['app'])
+            return self.reject(call, 'step', 'invalid_arguments', why=why, keep=True)
+        if menu and not valid_menu(args.get('menu')):
+            return self.reject(call, 'step', why='menu', keep=True)
+        if keys and not valid_keys(args.get('keys')):
+            return self.reject(call, 'step', why='keys', keep=True)
+        if (focus or nav) and not current and (not isinstance(args['app'], str) or not re.fullmatch(r'[\w -]{1,64}', args['app'])
                 or not args['app'].strip() or (args['app'].strip() == '当前' and not (
                     action in NAV_ACTIONS and task.bound_app == '当前'))):
-            return self.reject(call, 'step', 'invalid_arguments', why='app')
+            return self.reject(call, 'step', 'invalid_arguments', why='app', keep=True)
         if entry or action == 'select_window':
             value = args['text' if entry else 'window']
             if not plain_input(value) or (not entry and not 2 <= len(value) <= 64):
                 return self.reject(call, 'sensitive', why='input')
             if entry and isinstance(args['target'], str) and normalized(value) in normalized(args['target']):
-                return self.reject(call, 'bad_target', why='text_in_target')
+                return self.reject(call, 'bad_target', why='text_in_target', keep=True)
         # Repeating an action can undo a selection. Scrolling is different:
         # the content under the same point can have changed.
-        target = args.get('target', args.get('app', ''))
+        target = args.get('target', args.get('app', args.get('menu', args.get('keys', ''))))
         if (node in task.uncertain or (isinstance(target, str) and
                 (task.bound_app, normalized(target.strip())) in task.uncertain)):
-            return self.reject(call, 'step', why='unverified_repeat')
+            return self.reject(call, 'step', why='unverified_repeat', keep=True)
         if task.history and action not in ('scroll_up', 'scroll_down') and not (task.background and action == 'switch_app'):
             previous = task.history[-1]
-            label = args['app' if native else 'target']
+            if menu:
+                label = args['menu']
+            elif keys:
+                label = args['keys']
+            elif current:
+                label = '当前'
+            else:
+                label = args['app' if native else 'target']
             if (action != 'select_window' and (action == previous['action'] or (focus and previous['action'] in FOCUS_ACTIONS))
                     and isinstance(label, str) and normalized(label.strip()) == normalized(task.last_target)):
-                return self.reject(call, 'step', why='repeat')
+                return self.reject(call, 'step', why='repeat', keep=True)
         if not queued:
             task.root_call, task.root_response = call, self.codec.response_id
         task.active_node = node
@@ -442,10 +473,17 @@ class Engine:
         self.page_task = task
         step = {'index': len(task.calls), 'key': key, 'goal': task.goal}
         if native:
-            app = '当前' if current else args['app'].strip()
+            app = '当前' if (current or menu or keys) else args['app'].strip()
+            label = args['menu'] if menu else (args['keys'] if keys else app)
             self.count += 1
-            self.pending = Job(str(self.count), app, (), action, call)
-            extra = {'window': args['window']} if action == 'select_window' else {}
+            self.pending = Job(str(self.count), label, (), action, call)
+            extra = {}
+            if action == 'select_window':
+                extra['window'] = args['window']
+            if menu:
+                extra['menu'] = args['menu']
+            if keys:
+                extra['keys'] = args['keys']
             return [event('native', id=self.pending.uid, app=app, action=action, step=step,
                           callID=call[0], responseID=self.codec.response_id, **extra)]
         out = self.locate(args['target'], action, call=call, destination=args.get('destination'), step=step)
@@ -747,6 +785,8 @@ class Engine:
                     observed = 'entered'
                 elif job.action in NAV_ACTIONS and e.get('observation') == 'navigated':
                     observed = 'navigated'
+                elif job.action in ('menu', 'press_keys') and e.get('observation') == 'focused':
+                    observed = 'focused'
             if out and self.page_task and self.codec.features.frame_ack:
                 if self.codec.speaking or self.codec.await_new_speech or self.codec.voice_commit_pending:
                     return self.complete(status, 'unknown', None)

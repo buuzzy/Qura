@@ -309,6 +309,9 @@ private struct CheckFailure: Error {
         try check(WindowChoice.unique("不存在", in: ["工作"]) == nil, "missing title")
         try check(WindowChoice.unique("项目", in: Array(repeating: "项目", count: 13)) == nil, "window limit")
         try check(FieldEntry.accepts("春日笔记"), "plain text")
+        try check(KeyCommand.combo("cmd+c") != nil && KeyCommand.combo("enter") != nil, "key whitelist")
+        try check(KeyCommand.combo("cmd+q") == nil && KeyCommand.combo("cmd+space") == nil && KeyCommand.combo("") == nil, "key deny")
+        try check(KeyCommand.combo("cmd+c")?.flags.contains(.maskCommand) == true, "key flags")
         let shape: Packet = ["id": "box", "kind": "rect", "points": [0, 0, 400, 250]]
         let scene = try Artwork().applying([shape])
         try check(scene.shapes.count == 1, "add one object")

@@ -79,8 +79,9 @@ enum FrontAction: String, CaseIterable {
               let bundle = app.bundleIdentifier, !Desktop.excluded.contains(bundle) else { throw Problem("blocked") }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.12)
-        guard let window = Access.element(root, "AXFocusedWindow"),
-              Access.read(window, "AXSubrole") as? String == "AXStandardWindow" else { throw Problem("blocked") }
+        // Panels, dialogs and sheets are valid targets too: a newly opened
+        // document chooser is the frontmost window of its app.
+        guard let window = Access.element(root, "AXFocusedWindow") else { throw Problem("blocked") }
         self.app = app; self.root = root; self.window = window
         try validate()
     }
@@ -110,10 +111,8 @@ enum FrontAction: String, CaseIterable {
                   let focused = Access.element(root, "AXFocusedWindow"), CFEqual(focused, window) else { throw Problem("stale") }
         }
         guard AXIsProcessTrusted(), !app.isTerminated,
-              Access.read(window, "AXSubrole") as? String == "AXStandardWindow",
               Access.read(window, "AXMinimized") as? Bool != true,
-              Access.read(window, "AXModal") as? Bool != true,
-              (Access.read(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty else { throw Problem("stale") }
+              background ? Access.read(window, "AXSubrole") as? String == "AXStandardWindow" : true else { throw Problem("stale") }
     }
 }
 
