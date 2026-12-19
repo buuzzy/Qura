@@ -145,6 +145,15 @@
 - **预期改法**：在 `session.halt`/`core.fault` 日志中保留结构化 `code`（如 `network`/`http429`/`expired`/`protocol`）；对可重连错误提供“一键恢复当前共享（重新握手）”的轻量路径；文案区分“网络中断”与“配置/密钥问题”。
 - **验收标准**：断线原因可从日志判断；短暂网络抖动后能一键恢复且不影响已授权作用域。
 
+## Q-14 【已修复·待重测】“待发送数据积压，已停止共享”误杀正常会话（CorePipe 24 条固定上限）
+
+- **来源**：T04 第三次实测（`T04-attempt3.trace.jsonl`，10:24:19）+ 用户反馈
+- **优先级**：最高（会直接杀掉进行中的共享与已弹确认框的任务）
+- **现象与日志**：弹出「核对桌面任务」确认框 0.73 秒后 `session.halt reason=待发送数据积压，已停止共享`，日志仅 `audio.interrupt queued=29760`，无 `audio.overload`、无 `core.fault`；随后 `core.clear`/`core.page_end completed=false`。
+- **背景原因**：`mac/CorePipe.swift:68` `guard outstanding < 24 else { stop(); ended("overload"); return }` 是早期单请求-回执时代的保护，不适合现在持续流式链路：mic 约 16 条/秒、Gemini 流式音频/字幕每条经 `remote` 回传约 50 条/秒、屏幕帧 1 条/秒，合计约 67 条/秒；模型说话时瞬间 burst 顶到 24 即触发 `Problem("overload")`，文案映射为“待发送数据积压，已停止共享”。UI 上的“确认框弹出=成功”与 0.7 秒后的积压提示因此完全矛盾。
+- **预期改法（已实施）**：`mic`/`frame` 视为可丢流式包，outstanding ≥ 24 时直接丢弃；非流式包从 32 条开始计时，持续超过 4 秒或达 256 条才停止会话，并写 `core.overload` 日志（outstanding/kind/seconds）便于事后判定。
+- **验收标准**：模型说话 burst 期间不再出现“待发送数据积压，已停止共享”；若 core 真卡死 > 4 秒仍会安全停止并有日志；重测 T04 能顺利走到写入步骤。
+
 ## 修复顺序建议（待全部用例跑完后）
 
 1. Q-01（任务级确认）+ Q-02（打断语义）——两者强耦合，T02 中同时出现，先改。

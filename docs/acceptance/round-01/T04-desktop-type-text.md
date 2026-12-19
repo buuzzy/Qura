@@ -61,3 +61,10 @@
   - 拒绝发生在 `core/engine.py` `step()` 的参数校验阶段（`hint code=step` 即 `invalid_arguments`），**未生成 `model.capture`**，属于模型发来的 `desktop_step` 参数不合规（如后续步骤重复传 `goal`、key 不匹配或字段集合不符）。
   - 当前验收日志不记录被拒绝调用的原始 arguments，无法在事后判定具体哪一项违规 → 记入 Q-12（需要观测被拒调用参数/摘要）。
 - **结论**：T04 仍未通过；本轮暴露 Q-02（打断取消输入任务）、Q-12（后续 desktop_step 参数被拒不可观测）、Q-13（实时连接中途失败）。等待第三次重测：保持靠近麦克风、短句指令、Holo 定位期间保持安静。
+
+## 第三次实测（10:23:16–10:24:19，被“待发送数据积压”误杀，已修复待重测）
+
+- 日志：`T04-attempt3.trace.jsonl`（45 行）。
+- 过程：10:23:51 授权 TextEdit 进入 `desktop`；10:24:02 一次 `core.hint step`（模型前一步参数仍不合规，Q-12）；10:24:18.638 第 1 步 `model.native open_app 文本编辑 step=true` 正常触发，「核对桌面任务」确认框弹出（`prompt needsConsent=true`）；**0.73 秒后** 10:24:19.372 `session.halt reason=待发送数据积压，已停止共享` → `audio.interrupt queued=29760` → `core.clear id=13`、`core.page_end completed=false`。任务在确认前被整条共享被杀掉。
+- 根因（Q-14）：`mac/CorePipe.swift` 的 `outstanding < 24` 固定上限。真实会话流量约 67 条/秒（mic ~16/s + Gemini 流式音频/字幕回传每条走 `remote` ~50/s + 屏幕帧 1/s）；模型开口说话时回传 burst 直接顶穿 24 条，触发 `ended("overload")` → 文案“待发送数据积压，已停止共享”。与 `Audio.play` 的 120 秒播放队列无关（`queued=29760` 帧=1.24 秒，只是 halt 时被打断的播放残余）；本轮无 `audio.overload`。
+- 修复（本轮已改，`ebb272c` 之后）：mic/frame 作为可丢流式包，在 outstanding ≥ 24 时丢弃而不是计数；非流式包从 32 起计压，持续 > 4 秒或到 256 条才判 overload，并写入 `core.overload`（outstanding/kind/seconds）。88 项离线测试通过。

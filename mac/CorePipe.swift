@@ -8,6 +8,7 @@ import Foundation
     private let writer = DispatchQueue(label: "dev.qura.cmd", qos: .userInitiated)
     private let reader = DispatchQueue(label: "dev.qura.events", qos: .userInitiated)
     private var outstanding = 0
+    private var pressureSince: Date?
     private var incarnation = 0
     var receive: (Packet) -> Void = { _ in }
     var ended: (String) -> Void = { _ in }
@@ -65,7 +66,24 @@ import Foundation
 
     func send(_ packet: Packet, epoch: Int) {
         guard let input, process?.isRunning == true else { return }
-        guard outstanding < 24 else { stop(); ended("overload"); return }
+        // A live session moves ~70 packets/s through this pipe (mic taps,
+        // streamed model audio/captions, screen frames). A short queue while
+        // the core drains is normal: a fixed 24-packet cliff killed healthy
+        // sessions the moment the model spoke. Shed continuous media first
+        // and only treat sustained backpressure as an overload.
+        let kind = packet["type"] as? String ?? ""
+        if kind == "mic" || kind == "frame" {
+            if outstanding >= 24 { return }
+        } else if outstanding >= 32 {
+            let now = Date()
+            let since = pressureSince ?? now
+            pressureSince = since
+            if outstanding >= 256 || now.timeIntervalSince(since) > 4 {
+                Trace.log("core.overload", ["outstanding": outstanding, "kind": kind,
+                                            "seconds": now.timeIntervalSince(since)])
+                stop(); ended("overload"); return
+            }
+        }
         let stamp = incarnation
         outstanding += 1
         writer.async { [weak self] in
@@ -85,6 +103,7 @@ import Foundation
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.incarnation == stamp else { return }
                 self.outstanding -= 1
+                if self.outstanding < 32 { self.pressureSince = nil }
             }
         }
     }
@@ -92,6 +111,7 @@ import Foundation
     func stop() {
         incarnation &+= 1
         outstanding = 0
+        pressureSince = nil
         let old = input
         input = nil
         writer.async { try? old?.close() }
