@@ -83,6 +83,7 @@ final class MicConverter {
         do {
             try open(voiceProcessing: true)
         } catch {
+            Trace.log("audio.vp_failed", ["error": "\(error)"])
             stop()
             try open(voiceProcessing: false)
         }
@@ -125,15 +126,19 @@ final class MicConverter {
         engine = audio; player = output; format = fmt
         audio.prepare()
         do { try audio.start() } catch {
+            Trace.log("audio.start_failed", ["vp": voiceProcessing, "error": "\(error)"])
             stop()
             throw Problem("microphone")
         }
+        Trace.log("audio.open", ["vp": voiceProcessing, "rate": source.sampleRate,
+                                  "channels": source.channelCount, "tap": tap.channelCount])
         openedAt = Date()
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
                 object: audio, queue: .main) { [weak self, weak audio] _ in
             DispatchQueue.main.async {
                 guard let self, let audio, self.engine === audio else { return }
                 let age = Date().timeIntervalSince(self.openedAt)
+                Trace.log("audio.config_change", ["running": audio.isRunning, "age": age])
                 // Voice processing renegotiates the route right after start and
                 // posts this notification even though the device is usable.
                 if audio.isRunning { return }
@@ -144,10 +149,17 @@ final class MicConverter {
                         try? await Task.sleep(nanoseconds: 2_500_000_000)
                         guard let self, let audio, self.engine === audio else { return }
                         if audio.isRunning { return }
-                        do { try audio.start() } catch { self.failed("output") }
+                        do {
+                            try audio.start()
+                            Trace.log("audio.config_restarted", [:])
+                        } catch {
+                            Trace.log("audio.config_restart_failed", ["error": "\(error)"])
+                            self.failed("output")
+                        }
                     }
                     return
                 }
+                Trace.log("audio.device_lost", [:])
                 self.failed("output")
             }
         }
@@ -176,7 +188,10 @@ final class MicConverter {
         let n = Int(buffer.frameLength), version = outputVersion
         // Gemini can deliver a long reply faster than real time; allow two
         // minutes of queued speech before treating the stream as runaway.
-        guard n + scheduled <= 24_000 * 120 else { throw Problem("overload") }
+        guard n + scheduled <= 24_000 * 120 else {
+            Trace.log("audio.overload", ["queued": scheduled, "n": n])
+            throw Problem("overload")
+        }
         scheduled += n
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
@@ -187,6 +202,7 @@ final class MicConverter {
         if !player.isPlaying { player.play() }
     }
     func interrupt() {
+        if scheduled > 0 { Trace.log("audio.interrupt", ["queued": scheduled]) }
         outputVersion &+= 1
         scheduled = 0
         player?.stop()

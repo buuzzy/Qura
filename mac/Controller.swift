@@ -41,7 +41,10 @@ import AppKit
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        bar.onLive = { [weak self] in self?.toggleLive() }
+        bar.onLive = { [weak self] in
+            Trace.log("user.action", ["name": "mic"])
+            self?.toggleLive()
+        }
         bar.onMenu = { [weak self] button in self?.openMenu(button) }
         bar.onProbe = { [weak self] in self?.probe() }
         bar.onCancel = { [weak self] in self?.cancel() }
@@ -53,7 +56,12 @@ import AppKit
             }
             self.send(packet)
         }
-        locator.activity = { [weak self] event in self?.bar.activity.append(event) }
+        locator.activity = { [weak self] event in
+            var fields: [String: Any] = ["action": event.action, "stage": event.stage.rawValue]
+            if let step = event.step { fields["step"] = step }
+            Trace.log("activity", fields)
+            self?.bar.activity.append(event)
+        }
         locator.avoid = { [weak self] area in self?.bar.activity.avoid(area) }
         locator.stopSharing = { [weak self] in self?.halt($0) }
         locator.cancelTask = { [weak self] reason, stage in self?.cancelOperation(reason, stage: stage) }
@@ -65,6 +73,7 @@ import AppKit
         }
         locator.show = { [weak self] title, text, consent in
             guard let self else { return }
+            Trace.log("prompt", ["title": title, "detail": String(text.prefix(240)), "needsConsent": consent != nil])
             self.hideText?.cancel()
             self.bar.render(self.phase, title, detail: text, busy: true, consent: consent)
         }
@@ -155,6 +164,23 @@ import AppKit
         bar.home()
     }
     private func send(_ packet: Packet) {
+        if let type = packet["type"] as? String {
+            switch type {
+            case "finish":
+                var fields: [String: Any] = ["id": packet["id"] ?? "", "status": packet["status"] ?? ""]
+                if let observation = packet["observation"] as? String { fields["observation"] = observation }
+                Trace.log("ui.finish", fields)
+            case "open":
+                Trace.log("session.open", ["model": packet["model"] ?? "",
+                                            "page": packet["page"] ?? false,
+                                            "desktop": packet["desktop"] ?? false])
+            case "cancel":
+                Trace.log("user.cancel", [:])
+            case "close":
+                Trace.log("session.close", [:])
+            default: break
+            }
+        }
         if ready { pipe.send(packet, epoch: epoch) }
     }
     private func coreFailed(_ code: String) {
@@ -178,6 +204,7 @@ import AppKit
         bar.render(phase, defaultLine)
     }
     private func message(_ text: String, duration: TimeInterval = 5) {
+        Trace.log("notice", ["text": text])
         guard !locator.busy else { return }
         if phase == .idle { shortcut.remove() }
         hideText?.cancel()
@@ -190,6 +217,7 @@ import AppKit
         }
     }
     private func halt(_ label: String? = nil) {
+        Trace.log("session.halt", ["reason": label ?? "reset", "phase": "\(phase)"])
         epoch &+= 1
         picker?.dismiss(); picker = nil; shortcut.remove()
         phase = .idle; liveSince = nil
@@ -209,6 +237,7 @@ import AppKit
         cancelOperation(locator.alreadyPosted ? "已停止后续操作，已发出的操作无法撤回" : "已取消当前操作")
     }
     private func cancelOperation(_ reason: String, stage: ActivityEvent.Stage = .cancelled) {
+        Trace.log("user.cancel", ["reason": reason, "stage": stage.rawValue])
         guard locator.busy else { return }
         locator.recordStop(stage)
         epoch &+= 1
@@ -265,10 +294,15 @@ import AppKit
         }
         halt()
         guard ready else { message(Problem("notReady").label); return }
+        let mode = page != nil ? "page" : (prefs.allowClick && !scope.entries.isEmpty ? "desktop" : "plain")
+        Trace.log("session.start", ["mode": mode, "model": prefs.live,
+                                     "apps": scope.entries.map { $0.url.lastPathComponent },
+                                     "quick": scope.quick, "closeTabs": scope.closeTabs])
         do {
             if page == nil && consented != prefs {
                 let prior = epoch
                 let answer = Dialogs.consent(prefs)
+                Trace.log("user.consent", ["approved": answer.approved, "remember": answer.remember])
                 guard answer.approved, epoch == prior else { return }
                 if answer.remember { consented = prefs }
             }
@@ -308,6 +342,7 @@ import AppKit
         guard phase == .connecting, let screen = source else { return }
         handshake?.cancel(); handshake = nil
         do { try audio.start() } catch { halt(Problem(problemCode(error)).label); return }
+        Trace.log("session.online", ["model": prefs.live])
         phase = .live; liveSince = epoch; lastInput = 0; lastFrame = 0
         bar.render(.live, defaultLine)
         let shared = screen.page == nil ? "正在共享主屏和麦克风" : "正在共享框选网页和麦克风"
@@ -378,6 +413,7 @@ import AppKit
             }
             return
         }
+        traceEvent(type, packet)
         switch type {
         case "wire":
             if phase != .idle, let body = packet["payload"] as? Packet { link.send(body) }
@@ -413,7 +449,46 @@ import AppKit
         }
     }
 
+    private func traceEvent(_ type: String, _ packet: Packet) {
+        switch type {
+        case "capture":
+            var fields: [String: Any] = ["id": packet["id"] ?? "", "action": packet["action"] ?? "",
+                                          "target": packet["target"] ?? ""]
+            if let origin = packet["origin"] as? String { fields["origin"] = origin }
+            if let step = packet["step"] { fields["step"] = step }
+            Trace.log("model.capture", fields)
+        case "points":
+            let rows = packet["rows"] as? [[String: Any]] ?? []
+            Trace.log("model.points", ["id": packet["id"] ?? "", "action": packet["action"] ?? "",
+                                        "executable": packet["executable"] ?? false,
+                                        "click": packet["click"] ?? false,
+                                        "rows": rows.count,
+                                        "codes": rows.compactMap { $0["code"] as? String }])
+        case "native":
+            Trace.log("model.native", ["id": packet["id"] ?? "", "app": packet["app"] ?? "",
+                                        "action": packet["action"] ?? "",
+                                        "step": packet["step"] != nil])
+        case "caption":
+            Trace.log("model.caption", ["reply": packet["reply"] ?? 0, "delta": packet["delta"] ?? ""])
+        case "hint":
+            Trace.log("core.hint", ["code": packet["code"] ?? ""])
+        case "fault":
+            Trace.log("core.fault", ["code": packet["code"] ?? ""])
+        case "interrupt", "turn_cancelled":
+            Trace.log("core.\(type)", [:])
+        case "page_ready":
+            Trace.log("core.page_ready", ["id": packet["id"] ?? ""])
+        case "page_end":
+            Trace.log("core.page_end", ["completed": packet["completed"] ?? false])
+        case "clear":
+            Trace.log("core.clear", ["id": packet["id"] ?? ""])
+        default:
+            break
+        }
+    }
+
     @objc private func probe() {
+        Trace.log("user.action", ["name": "probe"])
         halt()
         guard ready else { message(Problem("notReady").label); return }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
