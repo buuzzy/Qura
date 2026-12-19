@@ -266,6 +266,7 @@ class Engine:
         self.version = 0
         self.work = None
         self.track_resources = False
+        self.voice_task = None
 
     def reply(self, call, status, resume=True, details=None):
         if call and self.codec:
@@ -569,8 +570,24 @@ class Engine:
             return self.reply(call, 'user_in_control', False)
         if name == 'cancel_target':
             self.last_voice_turn = self.codec.turn
+            self.voice_task = None
             self.codec.cancel_action()
             return self.abandon() + [event('dismiss')] + self.reply(call, 'cancelled', False)
+        if name == 'task':
+            # The voice model hands the whole desktop goal to the host loop and
+            # never drives individual steps. The host reports completion later.
+            if not self.codec.desktop:
+                return self.reject(call, 'step')
+            if not isinstance(args, dict) or set(args) != {'goal'} or not isinstance(args.get('goal'), str):
+                return self.reply(call, 'rejected', False, dict(status='rejected'))
+            goal = ' '.join(args['goal'].split())
+            if not 1 <= len(goal) <= 120 or not goal.isprintable():
+                return self.reply(call, 'rejected', False, dict(status='rejected'))
+            self.count += 1
+            task_id = str(self.count)
+            self.voice_task = task_id
+            return [event('task', id=task_id, goal=goal, callID=uid, responseID=self.codec.response_id)] + \
+                   self.reply(call, 'started', False, dict(status='started'))
         if self.page_task and self.page_task.paused:
             # A late tool request cannot resume a menu pause before new speech,
             # or displace a paused task with a standalone app/point request.
@@ -972,16 +989,19 @@ class Engine:
             self.track_resources = e.get('resourceTracking') is True
             self.version = 0
             self.user_in_control = False
+            self.voice_task = None
             self.recent.clear()
             return out + self.codec.start()
         if kind == 'close':
             self.codec = None
             self.user_in_control = False
+            self.voice_task = None
             return self.abandon(notify=False)
         if kind == 'takeover':
             # Only a host envelope can revoke control. No checkpoint survives.
             if not self.codec or self.user_in_control:
                 return []
+            self.voice_task = None
             self.user_in_control = True
             self.codec.takeover()
             return self.abandon(status='user_in_control')
@@ -1008,6 +1028,7 @@ class Engine:
             self.codec.cancel_action()
             return self.interrupt(e.get('checkpoint'), notify=True, manual=True)
         if kind == 'cancel':
+            self.voice_task = None
             if self.codec:
                 self.codec.cancel_action()
             return self.abandon()
@@ -1021,6 +1042,22 @@ class Engine:
                 if not (features.audio_input if kind == 'mic' else features.image_input):
                     return []
                 return self.codec.media(kind, e['data'])
+            if kind == 'task_done':
+                if not isinstance(e.get('id'), str) or e.get('id') != self.voice_task:
+                    return []
+                self.voice_task = None
+                status = e.get('status') if isinstance(e.get('status'), str) else 'failed'
+                summary = e.get('summary') if isinstance(e.get('summary'), str) else ''
+                summary = ' '.join(summary.split())[:120]
+                if status == 'completed':
+                    note = '已完成'
+                elif status == 'cancelled':
+                    note = '已取消'
+                else:
+                    note = '未完成' + ('：' + summary if summary else '')
+                if self.codec.ready and not self.codec.speaking and not self.user_in_control:
+                    return self.codec.text('【系统通知】后台桌面任务' + note + '。请用一句简短中文告诉用户结果，不要调用 task。')
+                return []
             if kind == 'text':
                 if self.pending or self.page_task or not self.codec.features.typed_input:
                     return [event('hint', code='notReady' if self.pending or self.page_task else 'voice_only')]

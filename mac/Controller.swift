@@ -7,6 +7,7 @@ import AppKit
     private let link = LiveLink()
     private let audio = VoiceIO()
     private let locator = Locator()
+    private let runner = TaskRunner()
     private let shortcut = StopShortcut()
     private var picker: RegionPicker?
     private lazy var bar = Bar()
@@ -99,6 +100,19 @@ import AppKit
             Trace.log("prompt", ["title": title, "detail": String(text.prefix(200)), "needsConsent": consent != nil])
             self.hideText?.cancel()
             self.bar.render(self.phase, title, detail: text, busy: true, consent: consent)
+        }
+        runner.onUpdate = { [weak self] text in
+            guard let self, self.phase == .live else { return }
+            Trace.log("task.update", ["text": String(text.prefix(60))])
+            self.bar.render(self.phase, "正在执行任务", detail: text, busy: true)
+        }
+        runner.onFinish = { [weak self] id, status, summary in
+            guard let self else { return }
+            Trace.log("task.done", ["id": id, "status": status, "summary": String(summary.prefix(80))])
+            guard self.phase == .live else { return }
+            self.send(["type": "task_done", "id": id, "status": status, "summary": String(summary.prefix(120))])
+            self.restore()
+            self.message(status == "completed" ? "任务完成：" + summary : "任务未完成：" + summary, duration: 6)
         }
         pipe.receive = { [weak self] packet in self?.event(packet) }
         pipe.ended = { [weak self] in self?.coreFailed($0) }
@@ -297,6 +311,7 @@ import AppKit
         watchdog?.cancel(); watchdog = nil
         hideText?.cancel(); hideText = nil
         source = nil; bar.activity.clear(); bar.answers.clear(); lastInput = 0; lastFrame = 0
+        runner.cancel()
         locator.resetSession(); link.close(); audio.stop()
         send(["type": "close"])
         if ready { send(groundingPacket) }
@@ -337,6 +352,7 @@ import AppKit
         if uncertain { locator.recordStop(.partial) }
         if locator.busy { locator.recordStop(stage) }
         else { locator.activity(ActivityEvent(localID: UUID(), step: nil, action: "本次会话", stage: stage)) }
+        runner.cancel()
         locator.resetSession()
         if chat != nil {
             chatHTTP?.cancel(); chatHTTP = nil; chatPending = false; chatActions = false
@@ -356,6 +372,11 @@ import AppKit
             return
         }
         Trace.log("user.cancel", ["reason": reason, "stage": stage.rawValue])
+        if runner.active {
+            runner.cancel()
+            if phase == .live { restore(); message(reason, duration: 3) }
+            if !locator.busy { return }
+        }
         if chat != nil, phase == .live, chatPending || locator.busy {
             // Invalidate old pipe packets before releasing the native job. HTTP
             // completions must also match their launch epoch and core request ID.
@@ -672,10 +693,17 @@ import AppKit
             locator.interruptedByCore(paused: Spot.boolean(packet["paused"]) == true)
             restore()
         case "dismiss":
+            runner.cancel()
             locator.recordStop(.cancelled)
             audio.interrupt(); bar.answers.hide(); locator.reset(); restore()
         case "clear":
             if let id = packet["id"] as? String { locator.clear(id) }
+        case "task":
+            guard phase == .live, chat == nil, prefs.allowClick, let source,
+                  let id = packet["id"] as? String, let goal = packet["goal"] as? String else { return }
+            Trace.log("task.start", ["id": id, "goal": String(goal.prefix(120))])
+            runner.start(id: id, goal: goal, source: source, prefs: prefs)
+            bar.render(phase, "正在执行任务", detail: goal, busy: true)
         case "native":
             guard phase == .live, let source else { return }
             locator.native(packet, prefs: prefs, sharing: source)

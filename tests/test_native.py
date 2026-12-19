@@ -554,6 +554,25 @@ class DesktopTests(unittest.TestCase):
             self.assertIsNone(self.e.pending)
             self.assertIsNone(self.e.page_task)
 
+    def test_voice_task_delegates_and_reports_completion(self):
+        first = self.step('t1', name='task', goal='打开文本编辑，新建空白文稿并写入春天的花园')
+        task, = [e for e in first if e['type'] == 'task']
+        self.assertEqual(task['goal'], '打开文本编辑，新建空白文稿并写入春天的花园')
+        self.assertTrue(any(e['type'] == 'wire' and e['payload']['toolResponse']['functionResponses'][0]['response']['status'] == 'started'
+                            for e in first))
+        # A new goal replaces the previous task; completion is reported as a system note.
+        second = self.step('t2', name='task', goal='写一句古诗')
+        newest, = [e for e in second if e['type'] == 'task']
+        self.assertNotEqual(first[0]['id'], newest['id'])
+        done = self.e.handle(dict(type='task_done', id=first[0]['id'], status='completed', summary='旧任务'))
+        self.assertEqual(done, [])
+        done = self.e.handle(dict(type='task_done', id=newest['id'], status='completed', summary='已写完'))
+        note = [e for e in done if e['type'] == 'wire'][0]['payload']['realtimeInput']['text']
+        self.assertIn('【系统通知】', note)
+        self.assertIn('已完成', note)
+        bad = self.step('t3', name='task', goal='')
+        self.assertFalse(any(e['type'] == 'task' for e in bad))
+
     def test_first_step_may_be_a_gesture_on_current_window(self):
         capture, = self.step(action='click', target='新建文稿按钮')
         self.assertEqual((capture['type'], capture['step']['index']), ('capture', 1))
@@ -1136,7 +1155,8 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(self.e.page_task)
 
     def test_step_limit(self):
-        self.assertIn('最多 16 步', self.e.codec.prompt)
+        self.assertIn('调用一次 task', self.e.codec.prompt)
+        self.assertNotIn('desktop_step', self.e.codec.prompt)
         job, = self.step()
         for i in range(1, 17):
             key = '%08x' % i

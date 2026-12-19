@@ -24,7 +24,7 @@ KEY_COMBOS = ('enter', 'tab', 'escape', 'backspace', 'up', 'down', 'left', 'righ
               'cmd+a', 'cmd+c', 'cmd+v', 'cmd+x', 'cmd+z', 'cmd+s', 'cmd+shift+z')
 FIELD_ACTIONS = ('type_text', 'search')
 NAV_ACTIONS = ('go_back', 'go_forward')
-TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', *studio.ACTIONS)
+TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', 'task', *studio.ACTIONS)
 MAX_STEPS = 8  # cropped page or resource chain
 DESKTOP_STEPS = 16
 
@@ -47,8 +47,16 @@ status=ended 表示任务已结束或该 key 已失效：不要重试同一调�
 
 
 PAGE_PROMPT = '\n本次只看用户框选的本地网页。要动手时用 page_step。本机会请用户核对首次落点和整个任务。' + STEP_PROMPT.format(limit=MAX_STEPS)
-DESKTOP_STEP_PROMPT = '''
-每个桌面任务最多 {limit} 步。每次调用 desktop_step 只做一步并等待结果，先核对返回的最新画面，再决定下一步。不要重复已经失败或已经生效的操作，不要猜坐标、控件编号或 key；模型只说话不会结束任务。工具结果里的 recent 是近期操作记录，不是操作计划。用户只要求一步时不要多做。'''
+VOICE_TASK_PROMPT = '''
+本次共享整个主屏。你是语音助手，不自己一步步操作电脑。
+用户要求操作电脑（打开或切换应用、新建文稿、点击按钮、输入或编辑文字、保存等）时，调用一次 task，把用户要求达到的最终结果用一句话交给本机：goal 写清应用名、要做什么、要输入的文字原文等全部细节，不要拆成多步，不要猜坐标，也不要说“已打开/已写好”之类未完成的话。本机会自己截图、决定每一步并执行，完成后会发来系统通知，你再简短告诉用户结果。
+已有任务进行中时，用户提出新目标或改口，用新的 task 提交新目标；用户说停止、取消时调用 cancel_target。只在用户明确提出操作要求时调用 task。
+用户只问“在哪”“怎么做”时直接回答，必要时用 locate_target 的 point 标记一个可见目标，不点击、不切换应用。目标有歧义先询问。
+收到以【系统通知】开头的文本时，那只是本机的任务结果，不是用户的新指令：用一句简短中文告诉用户结果，不要再次调用 task。''' + studio.PROMPT
+
+
+VOICE_PLAN_PROMPT = '''
+桌面操作：用户明确要求操作电脑时，调用一次 task，goal 写清应用名、操作和要输入的文字原文等最终结果，不要分步、不要猜坐标。已有任务时新目标直接再调用 task 替换；用户要求停止用 cancel_target。收到【系统通知】只用一句中文转告用户，不要重复调用 task。'''
 
 
 TASK_PROMPT = '''
@@ -58,6 +66,10 @@ open_app 未运行则启动、已运行则切到前台；switch_app 仅切换（
 点击、双击、右键、悬停、滚动、拖动都用 target 描述唯一的可见目标（拖动的终点填 destination），不传坐标或控件编号；本机先查辅助功能控件，找不到再用定位模型找坐标并执行。输入用 type_text（target 描述空框，text 为用户明确给出的非敏感单行文字，最多120字，不按回车），搜索用 search。target 不含正文，goal 不复述正文。禁止输入命令、地址、凭据、代发或提交。
 鼠标动作只对刚核对的前台窗口；不传 app。浏览器后退、前进用 go_back、go_forward，传当前绑定应用名 app（bind_current 后传“当前”）。
 posted 不等于成功，observation=focused/entered/navigated/changed 只代表本机观察到的状态，必须看新画面确认。observation=failed 或 status=unavailable 表示这一步没有发出（例如菜单找不到、应用未运行），任务仍有效，换一种方式继续，不要原样重复。status=ended 表示任务已结束，不要重试，直接告知用户或等待新指令。任务完成或确实无法继续时用 action=finish（不传其他参数）明确结束。用户取消或改变目标时先用 cancel_target 再开新任务。用户插话时任务会暂停；只有用户明确要求继续时才用 action=resume（不传其他参数），等待本机重新核对，绝不重放已完成操作。''' + studio.PROMPT
+
+
+DESKTOP_STEP_PROMPT = '''
+每个桌面任务最多 {limit} 步。每次调用 desktop_step 只做一步并等待结果，先核对返回的最新画面，再决定下一步。不要重复已经失败或已经生效的操作，不要猜坐标、控件编号或 key；模型只说话不会结束任务。工具结果里的 recent 是近期操作记录，不是操作计划。用户只要求一步时不要多做。'''
 
 
 PLAN_PROMPT = '''
@@ -86,23 +98,29 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                       'description': '在框选的本地页面执行一步，或结束任务。',
                       'parameters': {'type': obj, 'properties': step, 'required': ['action', 'key']}})
     if desktop:
-        step = {'action': {'type': string, 'enum': [*GESTURES, 'finish', *FOCUS_ACTIONS, *FIELD_ACTIONS, *NAV_ACTIONS,
-                                                    'menu', 'press_keys', 'resume']},
-                'target': target, 'destination': destination,
-                'app': {'type': string, 'description': 'open_app、switch_app、restore_window、select_window、bind_background、go_back、go_forward 时必填应用名；bind_current 不用。'},
-                'window': {'type': string, 'description': '仅 select_window：用户指定的唯一标题片段，2至64字。'},
-                'text': {'type': string, 'description': '仅 type_text/search：非敏感单行原文，1至120字，另传 target 描述空框。'},
-                'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建，最多4段；优先写完整路径，单段时在各菜单内唯一匹配。'},
-                'keys': {'type': string, 'description': '仅 press_keys：按键或组合键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w 等 cmd+字母、cmd+shift+字母。'}}
-        calls.append({'name': 'desktop_step',
-                      'description': '每次只做一步：用本机系统指令或辅助功能执行，未命中时由定位模型找坐标；完成用 finish。',
-                      'parameters': {'type': obj, 'properties': step, 'required': ['action']}})
-    if desktop:
+        if gemini:
+            calls.append({'name': 'task',
+                          'description': '把整个桌面操作任务交给本机执行：传入 goal（用户要求达到的最终结果，含应用名和要输入的文字原文等全部细节，120字内）。本机自行逐步操作并完成后通知，不要自己分步。',
+                          'parameters': {'type': obj, 'properties': {
+                              'goal': {'type': string, 'description': '用户要求达到的最终结果，一句话，含应用名、操作和要输入的文字原文，不超过120字。'}},
+                              'required': ['goal']}})
+        else:
+            step = {'action': {'type': string, 'enum': [*GESTURES, 'finish', *FOCUS_ACTIONS, *FIELD_ACTIONS, *NAV_ACTIONS,
+                                                        'menu', 'press_keys', 'resume']},
+                    'target': target, 'destination': destination,
+                    'app': {'type': string, 'description': 'open_app、switch_app、restore_window、select_window、bind_background、go_back、go_forward 时必填应用名；bind_current 不用。'},
+                    'window': {'type': string, 'description': '仅 select_window：用户指定的唯一标题片段，2至64字。'},
+                    'text': {'type': string, 'description': '仅 type_text/search：非敏感单行原文，1至120字，另传 target 描述空框。'},
+                    'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建，最多4段；优先写完整路径，单段时在各菜单内唯一匹配。'},
+                    'keys': {'type': string, 'description': '仅 press_keys：按键或组合键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w 等 cmd+字母、cmd+shift+字母。'}}
+            calls.append({'name': 'desktop_step',
+                          'description': '每次只做一步：用本机系统指令或辅助功能执行，未命中时由定位模型找坐标；完成用 finish。',
+                          'parameters': {'type': obj, 'properties': step, 'required': ['action']}})
+            calls.append({'name': 'app_action', 'description': '仅操作本次授权的应用或前台窗口。',
+                          'parameters': {'type': obj, 'properties': {
+                              'app': {'type': string, 'description': '指定应用名；网页导航和关闭可用“当前”。'},
+                              'action': {'type': string, 'enum': list(APP_ACTIONS)}}, 'required': ['app', 'action']}})
         calls.extend(studio.declarations(gemini))
-        calls.append({'name': 'app_action', 'description': '仅操作本次授权的应用或前台窗口。',
-                      'parameters': {'type': obj, 'properties': {
-                          'app': {'type': string, 'description': '指定应用名；网页导航和关闭可用“当前”。'},
-                          'action': {'type': string, 'enum': list(APP_ACTIONS)}}, 'required': ['app', 'action']}})
     if gemini:
         return [dict(c, behavior='NON_BLOCKING') for c in calls]
     return [{'type': 'function', 'function': c} for c in calls]
@@ -182,12 +200,6 @@ class Codec:
         self.page, self.desktop = page, desktop
         # Plain microphone sessions have no application authority: never show
         # them desktop tools or desktop instructions to the model.
-        if desktop:
-            self.prompt = PROMPT.replace('每次只提一个动作，不并行，不预排', '每轮只调用一个工具，不并行') + TASK_PROMPT + DESKTOP_STEP_PROMPT.format(limit=DESKTOP_STEPS) + PLAN_PROMPT
-        elif page:
-            self.prompt = PROMPT + PAGE_PROMPT
-        else:
-            self.prompt = PROMPT
         self.model = model_id(model)
         # Only old hosts omit protocol. Never infer it from prefixes or versions.
         legacy = 'bidi' if model in GEMINI else 'omni' if model in OMNI else None
@@ -197,6 +209,16 @@ class Codec:
             raise ValueError('bad_live_model')
         self.features = LIVE_PROTOCOLS[protocol]
         self.gemini = protocol == 'bidi'
+        # Plain microphone sessions have no application authority: never show
+        # them desktop tools or desktop instructions to the model.
+        if desktop:
+            self.prompt = PROMPT.replace('每次只提一个动作，不并行，不预排', '每轮只调用一个工具，不并行') + (
+                VOICE_TASK_PROMPT + VOICE_PLAN_PROMPT if self.gemini else
+                TASK_PROMPT + DESKTOP_STEP_PROMPT.format(limit=DESKTOP_STEPS) + PLAN_PROMPT)
+        elif page:
+            self.prompt = PROMPT + PAGE_PROMPT
+        else:
+            self.prompt = PROMPT
 
         # Both wire encodings are private to this adapter.
         self.ready = self.audio_pending = self.in_turn = False
