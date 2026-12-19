@@ -8,7 +8,7 @@
 
 - **来源**：T02（用户明确反馈：“觉得应该直接点击无需用户确认。如果每次点击任务都要用户确认，软件没有太大价值”）
 - **优先级**：高（直接影响产品价值）
-- **现象与日志**：T02 中打开计算器后，点击「数字 7」弹出「核对落点和控件（控件：7 / 数字7按键）」要求二次确认（`prompt needsConsent=true`，`activity 等待你确认`）。用户期望任务确认一次后，同一授权任务内后续点击直接执行。
+- **现象与日志**：T02 中打开计算器后，点击「数字 7」弹出「核对落点和控件（控件：7 / 数字7按键）」要求二次确认（`prompt needsConsent=true`，`activity 等待你确认`）。T03 正常步进流程（10:13:26）同样在第 2 步 `desktop_step click` 弹出 `prompt 核对落点和控件（任务：…·第 2 步 / 应用：计算器 / 控件：7）needsConsent=true`，确认后才发出点击。用户期望任务确认一次后，同一授权任务内后续点击直接执行。
 - **背景原因**：
   1. `mac/Locator.swift` 的单步鼠标路径（`capture` → `locateReview` → `Approval`）对每次 `locate_target` 点击都弹确认，这是安全设计（普通单步请求需确认）。
   2. 正常 `desktop_step`/`page_step` 任务的后续步骤本应免逐次确认，但 T02 中任务在 10:03:30 被语音打断清空（见 Q-02），模型退回单步 `locate_target click`，于是又触发单步确认。
@@ -23,7 +23,7 @@
 
 - **来源**：T02（日志 10:03:30）
 - **优先级**：高
-- **现象与日志**：第 1 步完成后（`core.page_ready`），用户开口说话触发 `core.interrupt`，引擎 `abandon()` 同时清掉 `page_task`，时间轴显示「语音打断，已停止后续操作」，`core.page_end completed=false`；随后模型退化为单步 `locate_target click`（不再带 `step`），二次确认问题随之出现（Q-01）。活动记录显示模型随后还按旧 key 尝试 `desktop_step` 触发 `bad_tool`（Q-03）。
+- **现象与日志**：T02 第 1 步完成后（`core.page_ready`），用户开口触发 `core.interrupt`，引擎 `abandon()` 同时清掉 `page_task`，时间轴「语音打断，已停止后续操作」、`core.page_end completed=false`；模型退化为单步 `locate_target click`（不再带 `step`），Q-01 二次确认随之出现，并出现 Q-03。T03（10:13:39）第 2 步完成后也再次复现「语音打断，已停止后续操作」+ `page_end completed=false`（尽管此时任务本应正常收尾），说明打断清任务不是偶发。
 - **背景原因**：
   - `core/realtime.py` `_ali`：`input_audio_buffer.speech_started` 一律返回 `interrupt`/`turn_cancelled`；`_google`：`voiceActivity ACTIVITY_START` 与 `content.interrupted` 都返回 `interrupt`，**不区分“用户刚开始说话/补充指令”还是“明确打断当前播放”**。
   - `core/engine.py` `remote()`：`elif kind == 'interrupt': out += [info] + self.abandon()`，`abandon()` 无条件把 `pending` 与 `page_task` 一起清零；`step()`/`complete()` 的每步 `next_key` 依赖 `page_task`，清掉后任务不可恢复。
@@ -52,7 +52,7 @@
 - **来源**：T02（10:03:40 `ui.finish status=posted observation=unchanged`、`notice 已发出操作 · 落点附近无明显变化`）
 - **优先级**：中
 - **现象与日志**：计算器点击数字 7 后界面确实显示 7，但落点附近的像素对比窗口（`Screen.swift` `Still.patch(around spot)`，96 pt 方形）没有覆盖远处显示区，本机返回 `unchanged`；提示可能让模型与用户误以为未生效，模型可能回答“不确定/没变化”。
-- **背景原因**：`mac/Screen.swift` `Still.observation(after:spots:)` 只在落点周边做未压缩像素比较；`core/engine.py` `finish()` 将 `observation` 传给模型与字幕状态。对于“点按数字键 → 顶部显示区更新”这类合理交互，变化在窗口其他区域。
+- **背景原因**：`mac/Screen.swift` `Still.observation(after:spots:)` 只在落点周边做未压缩像素比较；`core/engine.py` `finish()` 将 `observation` 传给模型与字幕状态。对于“点按数字键 → 顶部显示区更新”这类合理交互，变化在窗口其他区域。T03（10:13:30）在 `desktop_step` 任务路径下同一动作返回了 `window_changed`（“窗口其他区域有变化”），说明任务路径能给出窗口级线索，而单步路径返回 `unchanged`，两条路径观测口径不一致。
 - **预期改法**：
   - 观测分两层：保留落点局部变化判定（用于快速确认点击位置正确），增加窗口级/全屏级的轻量差异摘要（例如分块差分数或“其他区域有变化”）并在结果里提供 `window_changed` 或区域提示，由模型结合任务语义判断。
   - 调整文案：`unchanged` 改为“落点附近未见变化，其他区域可能有变化”，避免误导为失败；同时保证 `changed` 仍只作为“附近变化”证据、不宣称业务成功。
@@ -97,6 +97,18 @@
 - **背景原因**：`mac/Audio.swift` 在启动 2.5 秒内收到 `AVAudioEngineConfigurationChange` 时等待后调用 `audio.start()` 重启引擎；`AVAudioPlayerNode` 已调度但未播放的 buffer 在引擎重启后可能需要重新 `play()`，本次因启动早期尚无播放所以未暴露。
 - **预期改法**：重启成功后确保 `player.play()` 重新启动，并核对播放队列计数与实际播放状态；若在播放中发生真实设备切换则按既有策略停止并提示重开。
 - **验收标准**：启动阶段路由抖动后音频立即正常（已通过）；耳机↔外放切换用例中无静音/重复播放。
+
+## Q-10 语音距离远/识别失败时无明确反馈，模型给出误导性拒绝
+
+- **来源**：T03 首轮（`T03-attempt1.trace.jsonl`）+ 用户复测反馈（“距离电脑太远，导致识别失败；靠近后成功”）
+- **优先级**：中（体验/可诊断性）
+- **现象与日志**：用户离麦克风较远时，Gemini 收到无效/截断语音，两轮只回复“抱歉，我无法操作桌面或执行查找本地项目的操作。”“抱歉，我无法操作应用或执行点击操作。”；既未调用工具，也没有“没听清/请靠近”的提示，用户与验收者都误以为权限或功能失效。
+- **背景原因**：应用无本地 VAD/输入电平阈值提示与“未识别到语音/未听清”的反馈动作；模型在未听清时输出泛化拒绝；验收日志也未记录输入音量或用户话语转写（Gemini setup 未开启 `inputAudioTranscription`）。
+- **预期改法**：
+  - UI 侧利用已有 `MicConverter` 峰值（`level`）驱动悬浮条电平：长时间低信噪比/无有效语音时提示“请靠近麦克风再说一次”；对识别失败的请求给出轻提示而非沉默。
+  - 模型提示词约束：未听清/指令含糊时只请求重复或确认，不要输出“我无法操作…”的泛化拒绝。
+  - 可选：在验收模式记录输入电平摘要（不录原始音频）与输入转写摘要，便于判定识别问题。
+- **验收标准**：远距离说话不再出现“我无法操作应用/桌面”的误导性回复；应用提示重说或靠近麦克风；正常距离（如 T01）不受影响。
 
 ## 修复顺序建议（待全部用例跑完后）
 
