@@ -176,15 +176,28 @@
 - **预期改法（已实施）**：`AXEnabled` 仅在显式为 `false` 时拒绝（缺失视为可用）；无标签的纯 `AXTextArea`（非搜索、非安全、非保护内容）以“文档正文”作为显示名并照常走 `permits`（角色、子角色、敏感词、可写、空值、均满足）；`AXTextField`/搜索框仍必须有标签，安全边界不变。`MacChecks` 增 `FieldEntry.permits(role:"AXTextArea", subrole:"", labels:"文档正文", search:false)` 用例。
 - **验收标准**：对 TextEdit 空白文档执行 type_text 能通过 `inspect()`，写后读回 `observation=entered`，文档中出现且仅出现指定文字；密码框、带敏感词的控件仍被拒绝。
 
-## Q-17 【诊断中】type_text 落点被 `Desktop.uncovered` 判为 blocked（遮挡或落点越界）
+## Q-17 【已定位·暂不改（用户指示先记录）】type_text 的 Holo 落点越出前台窗口，被 `Desktop.uncovered` 判 blocked
 
 - **来源**：T04 第七次实测（`T04-attempt7.trace.jsonl`，10:41:15）
 - **优先级**：高（阻塞 type_text 写入）
 - **现象与日志**：FieldEntry 校验已通过（不再报 field）；`prepare()` 中 `ClickGuard.uncovered(area)` 抛 `blocked` → 提示“前台窗口、遮挡或输入状态不符合操作条件” → `ui.finish status=stale`、`page_end completed=false`。
 - **背景原因（待确认）**：`Desktop.uncovered`（`mac/ClickGuard.swift`）取窗口栈中第一个与落点外扩 2pt 的 `area` 相交的窗口，要求 `pid == 前台应用`、`layer == 0` 且完整包含 `area`。本机 10:42 窗口栈（TextEdit 置前时）：Qura 面板(layer 25, 自身排除) → Menubar(24) → Dock 全屏 backdrop(20, 已排除) → TextEdit [118,59 586×416] → WorkBuddy [0,29 1280×696] → 计算器 → MiniMax Code。若 Holo 落点落在 TextEdit 窗口外/边界上，或与其它 layer 0 窗口相交，即 blocked。当前日志未记坐标，无法区分“坐标错误”与“真实遮挡”。
 - **已实施诊断**：`Controller.traceEvent` 的 `model.points` 增加 `quartz`（落点坐标）与 `front`（前台 bundle）；`Desktop.uncovered` 失败时写 `guard.blocked`（area/front/frontApp/最顶层相交窗口 `pid:layer:frame`）。
-- **预期改法（待证据）**：若为落点越界/模型坐标偏差，考虑像单步点击一样改为“仅预览”并提示模型重新定位，或在 `points` 阶段校验落点在前台窗口可见区域内再进入 `prepare`；若为真实遮挡，保持拒绝并改进提示。不得绕过 `uncovered` 安全检查。
+- **实测证据（T04 第八次，`T04-attempt8.trace.jsonl`，10:46:39）**：`model.points quartz=[[512,292]] front=com.apple.TextEdit`；`guard.blocked area={{510,222.64},{4,4}} top="21634:0:{{0,29},{1280,696}}"`（WorkBuddy 窗口）。TextEdit 窗口当时位于 `[612,64 586×416]`，落点 x=512 在窗口左外侧。→ **不是遮挡误判，是 Holo 把“文档编辑区”定位到了窗口外**；`uncovered` 拒绝正确。
+- **预期改法（待办，用户决定暂不改）**：
+  1. 在 `points` 阶段先判断落点是否在 `binding.surface.frame` 内；越界时不终止任务，改为“仅预览 + 可重说/重定位一次”，避免每次 T04 都被 Model 偏差打断。
+  2. Holo 定位 prompt 强化：坐标必须落在当前前台窗口的可见区域内；`type_text` 的目标是文档正文区（窗口内较大的文本区域）。
+  3. 保留 `uncovered` 安全检查本身不动。
 - **验收标准**：日志能判定落点是否在 TextEdit 窗口内；合法落点可完成写入，越界落点不再以难懂文案终止任务而是给出可重试提示。
+
+## Q-18 【待修】首步 `desktop_step`（native）多带 `target` 被拒
+
+- **来源**：T04 第八次实测（`T04-attempt8.trace.jsonl`，10:45:19、10:45:26）
+- **优先级**：中
+- **现象与日志**：两次 `core.hint code=step why="fields:action,app,goal,key,target;want:action,app,goal,key"`，随后模型重试去掉 `target` 才成功（10:46:32 `open_app TextEdit step=true`）。任务被拒会 `page_end completed=false`，用户看到“已停止连续操作”。
+- **背景原因**：`core/realtime.py` `functions()` 的 `desktop_step` schema 把所有属性都列为 properties 且只 `required: ['action','key']`；Gemini 有时会把不相关字段也带上（`app` 之外又带 `target`）。`core/engine.py` `step()` 用 `set(args) != fields` 严格拒绝，与 Q-12（多带 app）同类。
+- **预期改法**：对 native 动作（open_app/switch_app/select_window/restore_window/close_*/go_back/go_forward 等）忽略与动作无关的多余字段（`target/destination/text`，值不参与执行），类似 Q-12 对非 native 步骤忽略 `app`；仍严格校验有效字段与敏感内容。可同时在 schema 描述里注明“只填与 action 相关的字段”。
+- **验收标准**：首步 native 带无关字段不再终止任务；真正非法字段（如错误 action 值、敏感 goal）仍拒绝并写 `why`。
 
 ## 修复顺序建议（待全部用例跑完后）
 

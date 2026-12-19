@@ -96,3 +96,11 @@
 - 进展：Q-16 修复生效：10:41:10 第 1 步 `page_ready`；10:41:11 `model.capture type_text` → Holo 定位（`target=文档编辑区`，4.2 秒）→ 10:41:15 `model.points executable=true`。随后本机在 `prepare()` 的 `ClickGuard.uncovered(area)` 抛出 `Problem("blocked")`，提示“前台窗口、遮挡或输入状态不符合操作条件”，`ui.finish status=stale`、`core.page_end completed=false`，未写入。FieldEntry 的控件校验不再报错。
 - 待确认（Q-17）：`uncovered` 要求落点区域上方最顶层窗口必须是当前前台应用（TextEdit）的 layer 0 窗口且完整包含该区域。本机当前窗口栈（10:42，TextEdit 置前）为：Qura 面板(layer 25，自身被排除) → 菜单栏(layer 24) → Dock 全屏背景(layer 20，代码已按 Dock 特例排除) → TextEdit [118,59 586×416] → WorkBuddy [0,29 1280×696] → 计算器 → MiniMax Code。落点是否落在 TextEdit 窗口之外/跨出边界/被其他窗口覆盖，当前日志没有坐标，无法判定。
 - 已加诊断（不改安全检查）：`model.points` 记录归一化落点的 quartz 坐标与前台 bundle；`Desktop.uncovered` 失败时写 `guard.blocked`（area、front、最顶层相交窗口 pid:layer:frame）。下次重测可直接定位是落点越界还是被遮挡。
+
+## 第八次实测（10:43:44–10:46:46，blocked 已定位为 Holo 落点越界；用户决定先记录不改）
+
+- 日志：`T04-attempt8.trace.jsonl`（68 行）。
+- **Q-18 复现**：10:45:19、10:45:26 两次首步 `desktop_step` 被拒，`core.hint why="fields:action,app,goal,key,target;want:action,app,goal,key"`——模型给 `open_app` 首步多带了 `target`；模型重试后（10:46:32）去掉 target 成功。
+- **Q-17 定位（本用例当前阻塞点）**：10:46:35 第 1 步 `page_ready`；10:46:36 `type_text target=文档编辑区` 进入 Holo 定位；10:46:39 `model.points quartz=[[512,292]] executable=true front=com.apple.TextEdit`；同一毫秒 `guard.blocked area={{510,222.64},{4,4}} front=83808(TextEdit) top="21634:0:{{0,29},{1280,696}}"`（21634 = WorkBuddy 窗口）。当时 TextEdit 窗口位于 `[612,64 586×416]`（x 612–1198），**落点 x=512 在窗口左侧外部**，压在最上层的是 WorkBuddy → `uncovered` 正确拒绝，`ui.finish status=stale`、提示“前台窗口、遮挡或输入状态不符合操作条件”、`page_end completed=false`，未写入。
+- 结论：`blocked` 不是遮挡误判，而是 **Holo 对「文档编辑区」给出的落点越出 TextEdit 窗口**（模型定位偏差，需研究其坐标/截图理解）；安全拦截本身正确。用户指示：**此问题先记录，不急着改**。
+- 改进方向（待办）：在 `points` 阶段先校验落点是否落在 `binding.surface.frame` 内；越界不要直接终止任务，改为“仅预览/请重说”或允许重定位一次；Holo prompt 强调落点必须在当前前台窗口内。详见 `ISSUES.md` Q-17。
