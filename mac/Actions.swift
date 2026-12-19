@@ -99,7 +99,7 @@ import CoreGraphics
     }
     static func combo(_ raw: String) -> Combo? {
         switch raw.lowercased() {
-        case "enter": return Combo(code: 36, flags: [])
+        case "enter", "return": return Combo(code: 36, flags: [])
         case "tab": return Combo(code: 48, flags: [])
         case "escape": return Combo(code: 53, flags: [])
         case "backspace": return Combo(code: 51, flags: [])

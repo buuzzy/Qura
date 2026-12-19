@@ -50,6 +50,10 @@ import Foundation
     private func loop(goal: String, source: ScreenSource, prefs: Preferences, deadline: TimeInterval,
                       token: Int) async -> (String, String) {
         var recent: [String] = []
+        var failedSignature = ""
+        var failureStreak = 0
+        var lastSignature = ""
+        var repeatStreak = 0
         for step in 1...Self.maxSteps {
             if !current(token) { return ("cancelled", "已取消") }
             if now() > deadline { return ("failed", "超过任务时限") }
@@ -65,7 +69,8 @@ import Foundation
             if !current(token) { return ("cancelled", "已取消") }
             onUpdate("第 \(step) 步 · 正在看屏幕")
             let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "未知"
-            let context = plannerContext(goal: goal, step: step, recent: recent, front: front)
+            let bound = runBinding?.focus.app.localizedName ?? "无（执行时自动绑定当前前台窗口）"
+            let context = plannerContext(goal: goal, step: step, recent: recent, front: front, bound: bound)
             let raw: String
             do {
                 raw = try await planner.next(context: context, jpeg: jpeg)
@@ -86,18 +91,39 @@ import Foundation
             if command.verb == "done" { return ("completed", goal) }
             if command.verb == "fail" { return ("failed", command.arg.isEmpty ? "无法继续" : String(command.arg.prefix(60))) }
             onUpdate("第 \(step) 步 · \(command.summary)")
+            let signature = command.verb + " " + command.arg
+            repeatStreak = signature == lastSignature ? repeatStreak + 1 : 1
+            lastSignature = signature
+            if repeatStreak >= 3 {
+                Trace.log("task.stalled", ["step": step, "verb": command.verb])
+                return ("failed", "同一命令重复 \(repeatStreak) 次仍没有进展")
+            }
             do {
                 let outcome = try await execute(command, source: source, prefs: prefs)
                 recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → \(outcome)")
+                failureStreak = 0; failedSignature = ""
             } catch is CancellationError {
                 return ("cancelled", "已取消")
             } catch let error as Failure {
                 recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(error.message)")
                 Trace.log("task.result", ["step": step, "ok": false, "why": String(error.message.prefix(80))])
+                failureStreak = failedSignature == signature ? failureStreak + 1 : 1
+                failedSignature = signature
+                if failureStreak >= 3 {
+                    return ("failed", "同一操作连续失败：\(command.summary)")
+                }
             } catch {
                 let label = Problem(problemCode(error)).label
                 recent.append("第 \(step) 步 \(command.verb) \(quoted(command.arg)) → 失败：\(label)")
                 Trace.log("task.result", ["step": step, "ok": false, "why": problemCode(error)])
+                failureStreak = failedSignature == signature ? failureStreak + 1 : 1
+                failedSignature = signature
+                if failureStreak >= 3 {
+                    return ("failed", "同一操作连续失败：\(command.summary)")
+                }
+            }
+            if failureStreak >= 2 {
+                recent.append("注意：上一操作已连续失败 \(failureStreak) 次，下一步必须换一种方式，不要重复同一命令")
             }
             if recent.count > 8 { recent.removeFirst(recent.count - 8) }
             try? await Task.sleep(nanoseconds: 420_000_000)
@@ -107,11 +133,12 @@ import Foundation
 
     private func quoted(_ value: String) -> String { "\"\(value)\"" }
 
-    private func plannerContext(goal: String, step: Int, recent: [String], front: String) -> String {
+    private func plannerContext(goal: String, step: Int, recent: [String], front: String, bound: String) -> String {
         var lines = [
             "用户目标：\(goal)",
             "当前步骤：第 \(step)/\(Self.maxSteps) 步",
             "最前应用：\(front)",
+            "当前窗口：\(bound)",
         ]
         if recent.isEmpty { lines.append("最近操作：无") }
         else {
@@ -177,12 +204,41 @@ import Foundation
     }
 
     private func ensureBinding() async throws -> DesktopFocus {
-        guard let binding = runBinding else { throw Failure(message: "还没有绑定窗口，先用 open_app 打开应用") }
-        if let fresh = await follow(binding, seconds: 1.8) {
-            runBinding = fresh
-            return fresh
+        if let binding = runBinding {
+            if let fresh = await follow(binding, seconds: 1.8) {
+                runBinding = fresh
+                return fresh
+            }
+            runBinding = nil
         }
-        throw Failure(message: "原窗口已变化，请重新 open_app")
+        // No binding yet (a new task on an already-open app, or the previous
+        // window closed): bind the window the user is looking at right now.
+        let fresh = try await bindFrontmost()
+        runBinding = fresh
+        return fresh
+    }
+
+    private func bindFrontmost() async throws -> DesktopFocus {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            throw Failure(message: "当前没有前台应用，请先用 open_app 打开目标应用")
+        }
+        let name = app.localizedName ?? app.bundleIdentifier ?? "未知"
+        let entry = try runScope.candidate(name)
+        runScope.grant(entry, remember: false)
+        runScope.approveTask(entry)
+        let deadline = now() + 0.9
+        while true {
+            if let map = try? DisplayMap.primary(),
+               let fresh = try? DesktopFocus(entry: entry, display: map),
+               (try? fresh.validate()) != nil {
+                Trace.log("task.autobind", ["app": name])
+                return fresh
+            }
+            if now() >= deadline { break }
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { throw CancellationError() }
+        }
+        throw Failure(message: "前台应用 \(name) 没有可用窗口，请用 open_app 或 press 打开窗口")
     }
 
     /// Keep the current window if it is still valid; otherwise follow the same
@@ -223,6 +279,9 @@ import Foundation
         let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { throw Failure(message: "click 需要目标描述") }
         var binding = try await ensureBinding()
+        if isWindowChrome(target, binding: binding) {
+            throw Failure(message: "这是窗口标题或标题栏，不要点击；当前窗口已聚焦，直接 type 或点击窗口里的内容")
+        }
         let still = try await source.capture(detail: false)
         try binding.validate()
         do {
@@ -244,6 +303,25 @@ import Foundation
         try await postMouse(double ? .doubleClick : .click, at: point, binding: binding)
         if let fresh = await follow(binding, seconds: 1.8) { runBinding = fresh }
         return "已点击 \(target)"
+    }
+
+    private func isWindowChrome(_ target: String, binding: DesktopFocus) -> Bool {
+        if let raw = Access.read(binding.focus.window, "AXTitle") as? String {
+            let title = normalizedTitle(raw)
+            if !title.isEmpty, normalizedTitle(target) == title { return true }
+        }
+        let wanted = normalizedTitle(target)
+        let chrome = ["标题栏", "窗口标题", "窗口栏", "title bar", "titlebar", "window title", "关闭按钮", "最小化按钮", "缩放按钮", "红黄绿"]
+        return chrome.contains(where: { wanted == $0 || wanted.contains($0) })
+    }
+
+    private func normalizedTitle(_ raw: String) -> String {
+        var text = raw.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in [" — 已编辑", " - 已编辑", " — edited", " - edited"] {
+            if text.hasSuffix(suffix) { text = String(text.dropLast(suffix.count)) }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func postMouse(_ action: PointerAction, at point: CGPoint, binding: DesktopFocus) async throws {
@@ -301,18 +379,45 @@ import Foundation
                                                          viewport: still.viewport) else { continue }
             let point = hit.spot.quartz(still.viewport)
             let control = ClickGuard.Control(element: hit.element, role: hit.item.role, label: hit.item.label)
-            try FieldEntry.write(text, at: point, binding: binding, search: false, expected: control,
-                                 deadline: now() + 2.5, willWrite: {})
-            guard NativeTarget.confirms(hit, input: text, in: binding) else {
+            let current = Access.read(hit.element, "AXValue") as? String ?? ""
+            if current.isEmpty {
+                try FieldEntry.write(text, at: point, binding: binding, search: false, expected: control,
+                                     deadline: now() + 2.5, willWrite: {})
+                guard NativeTarget.confirms(hit, input: text, in: binding) else {
+                    throw Failure(message: "写入后核对失败，不会重复写入")
+                }
+                return "已写入文字并核对"
+            }
+            // The document already has content. A selection (e.g. after cmd+a)
+            // is replaced; an empty selection appends at the end of the text.
+            let selected = selectedLength(hit.element)
+            if selected == 0 {
+                var range = CFRange(location: current.utf16.count, length: 0)
+                if let value = AXValueCreate(.cfRange, &range) {
+                    AXUIElementSetAttributeValue(hit.element, "AXSelectedTextRange" as CFString, value)
+                }
+            }
+            try typeUnicode(text, pid: binding.focus.pid)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let expected = selected > 0 ? text : current + text
+            let after = Access.read(hit.element, "AXValue") as? String ?? ""
+            guard after.utf8.elementsEqual(expected.utf8) else {
                 throw Failure(message: "写入后核对失败，不会重复写入")
             }
-            return "已写入文字并核对"
+            return selected > 0 ? "已替换选中文字并核对" : "已在文末追加文字并核对"
         }
         // No blank AX text area found: type into whatever control has focus
         // in the bound app without pressing Return.
         try typeUnicode(text, pid: binding.focus.pid)
         if let fresh = await follow(binding, seconds: 0.5) { binding = fresh; runBinding = fresh }
         return "已向焦点位置输入文字"
+    }
+
+    private func selectedLength(_ element: AXUIElement) -> Int {
+        guard let raw = Access.read(element, "AXSelectedTextRange"), CFGetTypeID(raw) == AXValueGetTypeID() else { return 0 }
+        var range = CFRange()
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return 0 }
+        return max(0, range.length)
     }
 
     private func typeUnicode(_ text: String, pid: pid_t) throws {
@@ -388,8 +493,11 @@ struct Command {
         let verb = String(head).lowercased()
         guard verbs.contains(verb) else { return nil }
         var arg = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
-        if arg.count >= 2, let first = arg.first, let last = arg.last,
-           (first == "\"" && last == "\"") || (first == "“" && last == "”") || (first == "'" && last == "'") {
+        if let first = arg.first, ["\"", "“", "'"].contains(first) {
+            // A quoted argument must close; an unclosed quote means the reply
+            // was cut off and must not be executed as partial text.
+            let closing: Character = first == "“" ? "”" : first
+            guard arg.count >= 2, arg.last == closing else { return nil }
             arg = String(arg.dropFirst().dropLast())
         }
         return Command(verb: verb, arg: arg)
@@ -415,19 +523,29 @@ struct Command {
     press "按键"       例如 press "cmd+n"、"enter"、"tab"、"escape"、"cmd+a"、"cmd+s"
     click "可见目标描述"
     double_click "可见目标描述"
-    type "文字"        把文字写入当前焦点的空白文本区或文档正文，不按回车；文字必须与用户目标完全一致
+    type "文字"        把文字写入当前焦点的空白文本区或文档正文，不按回车；目标给出原文时必须逐字一致，目标只要求写古诗/一句话时自行写出一句贴切内容
     wait
     done               屏幕状态已经满足用户目标时输出
     fail "原因"        确实无法继续时输出
     规则：
     - 只做下一步，等新截图和执行结果后再决定后续。
     - 新建文档优先用快捷键（如 press "cmd+n"）或 menu。
-    - 输入文字前确认光标已在空白文档或输入框内；不要在已有内容里重复写入。
+    - 输入文字前确认光标已在空白文档或输入框内；type 在已有文档中默认追加到末尾，若需整体替换先 press "cmd+a" 再 type。
     - 不要输出坐标，不要假设截图中不存在的控件；不要重复已经失败且完全相同的命令。
+    - 后台没有已绑定窗口时，click / type / press 会自动作用于当前最前的窗口；如果目标应用不在最前面，先 open_app 切换。
     - 用户明确说“不要按回车”就不要按 enter。目标达成后立刻只输出 done。
+    - 如果最近操作显示某一步失败，下一步必须换一种命令或改参数；同一命令失败两次后就不要再输出它。
+    - open_app 成功后不要再重复 open_app；截图已显示目标应用在最前面且有可输入文档时，直接 type 写入或点击文档内容。
+    - 已经出现空白文档窗口后，下一步直接 type 输入文字，不要再 open_app 或 cmd+n。
+    - 用户要求写入长文字时，一次 type 写完整篇内容（保持原文），不要分多步重复输入；不要自行添加标题、换行或回车。
+    - 只有用户目标明确要求“保存、另存为、命名、新建文件、打开文件”时才 press "cmd+s" 或操作保存/打开对话框；只要求输入、修改、查看文字时绝不保存，也不要碰文件名输入框。
+    - 出现保存、打开、选择文件等对话框而目标没要求保存或打开时，按 escape 关闭它，然后继续或 done。
+    - 最近操作显示文字已成功写入、对照最新截图内容与用户目标一致时，下一步立即只输出 done，不要再做任何附加操作。
+    - 不要点击窗口标题栏、文档名标题、红黄绿窗口控制按钮或菜单栏。窗口已由本机自动聚焦，直接 type 写入正文或点击窗口内容。
+    - 不要输入 return，回车键只能写作 enter。
     """
 
-    private static let preferred = ["gemini-2.5-flash", "gemini-3-flash", "gemini-3-flash-preview", "gemini-2.0-flash"]
+    private static let preferred = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash", "gemini-2.5-flash"]
 
     private func key() throws -> String { try Secret.google.read() }
 
@@ -501,23 +619,47 @@ struct Command {
                 ["text": context],
                 ["inlineData": ["mimeType": "image/jpeg", "data": jpeg]],
             ]]],
-            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 256],
+            "generationConfig": ["temperature": 0.1, "maxOutputTokens": 2048],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let start = now()
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw TaskRunner.Failure(message: "网络无响应") }
-        guard http.statusCode == 200 else { throw TaskRunner.Failure(message: "HTTP \(http.statusCode)") }
-        guard data.count < 2_000_000,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? Packet,
-              let candidates = obj["candidates"] as? [Packet], let first = candidates.first,
-              let content = first["content"] as? Packet,
-              let parts = content["parts"] as? [Packet] else {
-            throw TaskRunner.Failure(message: "回复为空或无法解析")
+        var lastError = "网络错误"
+        for attempt in 1...3 {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { lastError = "网络无响应"; throw TaskRunner.Failure(message: lastError) }
+                if http.statusCode == 200 {
+                    guard data.count < 2_000_000,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? Packet,
+                          let candidates = obj["candidates"] as? [Packet], let first = candidates.first,
+                          let content = first["content"] as? Packet,
+                          let parts = content["parts"] as? [Packet] else {
+                        throw TaskRunner.Failure(message: "回复为空或无法解析")
+                    }
+                    let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { throw TaskRunner.Failure(message: "回复为空") }
+                    Trace.log("task.planner", ["model": model, "ms": millis(start), "chars": text.count, "attempts": attempt])
+                    return text
+                }
+                lastError = "HTTP \(http.statusCode)"
+                guard http.statusCode == 429 || http.statusCode >= 500 else {
+                    throw TaskRunner.Failure(message: lastError)
+                }
+            } catch let error as TaskRunner.Failure where error.message == "回复为空或无法解析" || error.message == "回复为空" {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as TaskRunner.Failure {
+                lastError = error.message
+            } catch {
+                lastError = (error as? URLError)?.code == .timedOut ? "请求超时" : "网络错误"
+            }
+            if attempt < 3 {
+                Trace.log("task.planner_retry", ["step": attempt, "why": lastError])
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
         }
-        let text = parts.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw TaskRunner.Failure(message: "回复为空") }
-        Trace.log("task.planner", ["model": model, "ms": millis(start), "chars": text.count])
-        return text
+        throw TaskRunner.Failure(message: lastError)
     }
 }

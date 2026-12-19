@@ -205,7 +205,50 @@ import AppKit
             stopSharing()
         } else if line == "quit" {
             NSApp.terminate(nil)
+        } else if line.hasPrefix("closeall ") {
+            // Test-driver only: close every window of the named app so an
+            // automated run does not leave restored documents behind.
+            let name = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces)
+            automationCloseWindows(name)
         }
+    }
+    private func automationCloseWindows(_ name: String) {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == name }) else { return }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        let windows = (Access.read(root, "AXWindows") as? [AXUIElement]) ?? []
+        for window in windows {
+            if let close = Access.children(window, limit: 40).first(where: {
+                (Access.read($0, "AXSubrole") as? String) == "AXCloseButton"
+            }) {
+                AXUIElementPerformAction(close, "AXPress" as CFString)
+                Thread.sleep(forTimeInterval: 0.35)
+                automationDiscardTestDocument(root)
+            }
+        }
+        Trace.log("auto.closeall", ["app": name, "windows": windows.count])
+    }
+    /// Discard the save prompt of an untitled test document opened by this run.
+    private func automationDiscardTestDocument(_ root: AXUIElement) {
+        var queue = [root], visited = 0
+        var seen: [String] = []
+        while !queue.isEmpty, visited < 500 {
+            let node = queue.removeFirst(); visited += 1
+            let role = Access.read(node, "AXRole") as? String ?? ""
+            if role == "AXButton" {
+                let title = Access.read(node, "AXTitle") as? String ?? ""
+                seen.append(title)
+                if ["删除", "Delete", "不保存", "Don't Save"].contains(title) {
+                    AXUIElementPerformAction(node, "AXPress" as CFString)
+                    Thread.sleep(forTimeInterval: 0.25)
+                    Trace.log("auto.discard", ["pressed": title, "seen": seen.joined(separator: "|")])
+                    return
+                }
+            }
+            queue += Access.children(node, limit: 60)
+            if let sheets = Access.read(node, "AXSheets") as? [AXUIElement] { queue += sheets }
+        }
+        Trace.log("auto.discard", ["pressed": "", "seen": seen.joined(separator: "|"), "visited": visited])
     }
     private func automationSay(_ text: String) {
         guard phase == .live, chat == nil, prefs.liveProtocol.acceptsText else {
