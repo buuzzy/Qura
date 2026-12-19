@@ -38,6 +38,7 @@ import AppKit
     private var operatorWatch: Task<Void, Never>?
     private var lastOpTick: TimeInterval = 0
     private var nudgeStreak = 0
+    private var operatorStep = 0
     private var chat: ChatConnection?
     private var chatHTTP: Task<Void, Never>?
     private var chatActions = false
@@ -338,11 +339,23 @@ import AppKit
         let wasActive = operatorActive || liveCall != nil || thinkCall != nil
         operatorWork?.cancel(); operatorWork = nil
         operatorWatch?.cancel(); operatorWatch = nil
-        nudgeStreak = 0
+        nudgeStreak = 0; operatorStep = 0
         liveCall = nil; thinkCall = nil; operatorActive = false
         source?.stream.minInterval = 1
         if cancelled && wasActive {
             Trace.log("task.done", ["id": "", "status": "cancelled", "summary": "已取消"])
+        }
+    }
+    private func actionLabel(_ action: String, _ packet: Packet) -> String {
+        switch action {
+        case "click": return "点击「\(packet["target"] as? String ?? "")」"
+        case "double_click": return "双击「\(packet["target"] as? String ?? "")」"
+        case "type": return "输入文字"
+        case "press": return "按键 \(packet["keys"] as? String ?? "")"
+        case "menu": return "菜单 \(packet["menu"] as? String ?? "")"
+        case "open_app": return "打开 \(packet["app"] as? String ?? "")"
+        case "wait": return "观察画面，等待变化"
+        default: return action
         }
     }
     private func touchOperator() {
@@ -397,6 +410,8 @@ import AppKit
             runner.beginOperator()
         }
         touchOperator()
+        operatorStep += 1
+        bar.render(.live, "正在执行任务", detail: "第 \(operatorStep) 步 · " + actionLabel(action, packet), busy: true)
         let target = packet["target"] as? String ?? ""
         let verb = action
         var arg = ""
@@ -423,6 +438,8 @@ import AppKit
             guard !Task.isCancelled, self.liveCall == id, self.phase == .live else { return }
             self.liveCall = nil
             self.touchOperator()
+            self.bar.render(.live, "正在执行任务",
+                            detail: (result.ok ? "✓ " : "✗ ") + String(result.outcome.prefix(48)), busy: true)
             Trace.log("op.result", ["id": id, "ok": result.ok, "obs": result.observation,
                                     "outcome": String(result.outcome.prefix(100)), "digest": result.digest.count])
             self.send(["type": "op_result", "id": id, "status": result.ok ? "posted" : "not_executed",
@@ -449,6 +466,7 @@ import AppKit
             runner.beginOperator()
         }
         touchOperator()
+        self.bar.render(.live, "正在思考", detail: "请教决策顾问：" + String(question.prefix(36)), busy: true)
         let prefs = self.prefs
         Trace.log("think.request", ["id": id, "q": String(question.prefix(120))])
         operatorWork?.cancel()
@@ -458,6 +476,9 @@ import AppKit
             guard !Task.isCancelled, self.thinkCall == id, self.phase == .live else { return }
             self.thinkCall = nil
             self.touchOperator()
+            self.bar.render(.live, "已获建议",
+                            detail: result.ok ? "顾问：" + String(result.advice.prefix(52)) : "顾问暂不可用，继续自己判断",
+                            busy: true)
             Trace.log("think.result", ["id": id, "ok": result.ok, "chars": result.advice.count,
                                         "advice": String(result.advice.prefix(140))])
             self.send(["type": "think_result", "id": id, "ok": result.ok,
