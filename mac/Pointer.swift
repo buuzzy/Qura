@@ -113,6 +113,25 @@ enum PointerOrigin {
         } else {
             let right = action == .rightClick
             let pairs: Int64 = action == .doubleClick ? 2 : 1
+            // Local interpolation: slide the pointer to the target along an
+            // ease-out path instead of teleporting, so hover states and the
+            // visible cursor follow a human-like approach.
+            if let start = CGEvent(source: nil)?.location {
+                let dx = p.x - start.x, dy = p.y - start.y
+                let dist = hypot(dx, dy)
+                if dist > 10 {
+                    let steps = min(8, max(3, Int(dist / 110)))
+                    for i in 1...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        let ease = 1 - pow(1 - t, 2.2)
+                        let q = CGPoint(x: start.x + dx * ease, y: start.y + dy * ease)
+                        let move = try Self.mouse(.mouseMoved, q, count: 0)
+                        try validate()
+                        move.post(tap: .cghidEventTap)
+                        try await Task.sleep(nanoseconds: 11_000_000)
+                    }
+                }
+            }
             for count in 1...pairs {
                 if count > 1 { try await Task.sleep(nanoseconds: 65_000_000) }
                 let down = try Self.mouse(right ? .rightMouseDown : .leftMouseDown, p, right: right, count: count)

@@ -63,50 +63,72 @@ def plain_input(value):
         r'token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:', text)
 
 
+CONFIRM_NOTE = ('这一步涉及敏感或可能不可逆的改动，本机没有执行。请先用语音向用户说明要做什么并征得明确同意；'
+                '用户同意后，用相同参数重试并在参数里加 confirmed: true；用户未同意就停止，不要换个说法绕过。')
+
+
 def live_action(args):
-    """Validate one realtime operator action; return a clean dict or None."""
+    """Validate one realtime operator action: clean dict, {'confirm': True} or None."""
     if not isinstance(args, dict) or not isinstance(args.get('action'), str) or args['action'] not in LIVE_ACTIONS:
         return None
     action = args['action']
+    confirmed = args.get('confirmed', False)
+    if type(confirmed) is not bool:
+        return None
+    rest = {k: v for k, v in args.items() if k != 'confirmed'}
     out = {'action': action}
+    sensitive = False
     try:
         if action in ('click', 'double_click'):
-            if set(args) != {'action', 'target'}:
+            if set(rest) != {'action', 'target'}:
                 return None
-            target = target_text(args.get('target'))
-            if SENSITIVE.search(normalized(target)):
-                return None
+            target = target_text(rest.get('target'))
+            sensitive = bool(SENSITIVE.search(normalized(target)))
             out['target'] = target
         elif action == 'type':
-            if set(args) != {'action', 'target', 'text'}:
+            if set(rest) != {'action', 'target', 'text'}:
                 return None
-            target = target_text(args.get('target'))
-            text = args.get('text')
-            if not plain_input(text) or SENSITIVE.search(normalized(target)):
+            target = target_text(rest.get('target'))
+            text = rest.get('text')
+            if not plain_input(text):
                 return None
+            sensitive = bool(SENSITIVE.search(normalized(target)))
             out.update(target=target, text=text)
         elif action == 'press':
-            if set(args) != {'action', 'keys'} or not valid_keys(args.get('keys')):
+            if set(rest) != {'action', 'keys'} or not valid_keys(rest.get('keys')):
                 return None
-            out['keys'] = args['keys']
+            out['keys'] = rest['keys']
         elif action == 'menu':
-            if set(args) != {'action', 'menu'} or not valid_menu(args.get('menu')):
+            if set(rest) != {'action', 'menu'}:
                 return None
-            out['menu'] = args['menu']
+            menu = rest.get('menu')
+            if not menu_path_ok(menu):
+                return None
+            sensitive = bool(SENSITIVE.search(normalized(menu)))
+            out['menu'] = menu
         elif action == 'open_app':
-            if set(args) != {'action', 'app'}:
+            if set(rest) != {'action', 'app'}:
                 return None
-            app = args.get('app')
-            if (not isinstance(app, str) or not re.fullmatch(r'[\w .\-]{1,64}', app) or not app.strip()
-                    or SENSITIVE.search(normalized(app))):
+            app = rest.get('app')
+            if not isinstance(app, str) or not re.fullmatch(r'[\w .\-]{1,64}', app) or not app.strip():
                 return None
+            sensitive = bool(SENSITIVE.search(normalized(app)))
             out['app'] = app.strip()
-        elif action == 'wait':
-            if set(args) != {'action'}:
+        elif action in ('wait', 'inspect'):
+            if set(rest) != {'action'}:
                 return None
     except ValueError:
         return None
+    if sensitive and not confirmed:
+        return {'confirm': True}
     return out
+
+
+def menu_path_ok(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 120 or not value.isprintable() or value != value.strip():
+        return False
+    parts = value.split('>')
+    return 1 <= len(parts) <= 4 and all(1 <= len(p.strip()) <= 40 and p == p.strip() for p in parts)
 
 
 def valid_keys(value):
@@ -314,6 +336,7 @@ class Engine:
         self.track_resources = False
         self.voice_task = None
         self.live_call = None
+        self.live_queue = []
         self.think_call = None
 
     def reply(self, call, status, resume=True, details=None):
@@ -332,9 +355,12 @@ class Engine:
         task, self.page_task = self.page_task, None
         out = [event('clear', id=job.uid)] if job else []
         live, self.live_call = self.live_call, None
+        queued, self.live_queue = self.live_queue, []
         think, self.think_call = self.think_call, None
         if live:
             out.append(event('op_cancel', id=live[0]))
+        for call in queued:
+            out.append(event('op_cancel', id=call[0]))
         if think:
             out.append(event('op_cancel', id=think[0]))
         if task:
@@ -632,7 +658,26 @@ class Engine:
             # screen, one verified action per call, with fresh readable state.
             if not self.codec.desktop or not getattr(self.codec, 'gemini', False):
                 return self.reply(call, 'rejected', False, dict(status='rejected'))
-            if self.live_call is not None or self.think_call is not None or self.pending or self.page_task:
+            if name == 'desktop_act':
+                # Actions may queue behind the running one (streamed sequences);
+                # only thinking or other host work blocks a new action.
+                if self.think_call is not None or self.pending or self.page_task:
+                    return self.reply(call, 'busy', True, dict(status='busy'))
+                clean = live_action(args)
+                if clean is None:
+                    return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
+                if clean.get('confirm'):
+                    return self.reply(call, 'confirm', True, dict(status='confirm', outcome=CONFIRM_NOTE))
+                self.last_voice_turn = self.codec.turn
+                self.count += 1
+                if self.live_call is None:
+                    self.live_call = call
+                else:
+                    self.live_queue.append(call)
+                action = clean.pop('action')
+                return [event('live_act', id=call[0], action=action, callID=uid,
+                              responseID=self.codec.response_id, **clean)]
+            if self.live_call is not None or self.live_queue or self.think_call is not None or self.pending or self.page_task:
                 return self.reply(call, 'busy', True, dict(status='busy'))
             if name == 'think':
                 if (not isinstance(args, dict) or set(args) != {'question'}
@@ -644,16 +689,6 @@ class Engine:
                 self.count += 1
                 return [event('live_think', id=call[0], question=args['question'].strip(),
                               callID=uid, responseID=self.codec.response_id)]
-            if name == 'desktop_act':
-                clean = live_action(args)
-                if clean is None:
-                    return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
-                self.last_voice_turn = self.codec.turn
-                self.live_call = call
-                self.count += 1
-                action = clean.pop('action')
-                return [event('live_act', id=call[0], action=action, callID=uid,
-                              responseID=self.codec.response_id, **clean)]
             if (not isinstance(args, dict) or set(args) != {'status', 'summary'}
                     or args.get('status') not in ('completed', 'failed')
                     or not isinstance(args.get('summary'), str) or not args['summary'].isprintable()):
@@ -793,20 +828,52 @@ class Engine:
         if self.work and not self.pending and not tools and self.codec.decision_done:
             self.end_work()
         operator = bool(self.codec and self.codec.desktop and getattr(self.codec, 'gemini', False))
-        if len(tools) > 1 and operator and not self.live_call and not self.think_call:
-            # A realtime operator may overshoot and emit several calls before it
-            # sees a result. Run only the first; tell the rest to wait.
-            first = tools[0]
-            if first['name'] in ('desktop_act', 'finish_task', 'think'):
-                out += self.tool(first)
-            else:
-                out += self.reply((first['id'], first['name']), 'rejected', False, dict(status='rejected'))
-            for m in tools[1:]:
+        if len(tools) > 1 and operator:
+            # Streaming operator: a realtime model may emit a sequence of
+            # desktop_act calls in one turn. Queue a leading chain of valid
+            # actions (the host runs them in order, with fresh readable text
+            # between steps, and stops at the first miss); anything after an
+            # invalid call, or any think/finish/other tool, waits its turn.
+            chain = self.think_call is None and not self.pending and not self.page_task
+            for m in tools:
                 uid, name = m['id'], m['name']
-                if (name in TOOLS and isinstance(uid, str) and 0 < len(uid) <= 256
-                        and uid.isprintable() and uid not in self.recent):
-                    self.recent.append(uid)
-                    out += self.reply((uid, name), 'busy', True, dict(status='busy'))
+                if (not isinstance(uid, str) or not uid.strip() or len(uid) > 256 or not uid.isprintable()
+                        or name not in TOOLS):
+                    out += self.reject()
+                    chain = False
+                    continue
+                if uid in self.recent:
+                    continue
+                self.recent.append(uid)
+                call = (uid, name)
+                if not chain:
+                    out += self.reply(call, 'deferred', True, dict(
+                        status='deferred',
+                        outcome='排队中：等前面的动作执行完并看到结果后，再调用本工具。'))
+                    continue
+                if name != 'desktop_act':
+                    chain = False
+                    out += self.reply(call, 'deferred', True, dict(
+                        status='deferred',
+                        outcome='先等桌面动作执行完并看到结果，再调用本工具。'))
+                    continue
+                clean = live_action(m['args'])
+                if clean is None:
+                    chain = False
+                    out += self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
+                    continue
+                if clean.get('confirm'):
+                    out += self.reply(call, 'confirm', True, dict(status='confirm', outcome=CONFIRM_NOTE))
+                    continue
+                self.last_voice_turn = self.codec.turn
+                self.count += 1
+                if self.live_call is None:
+                    self.live_call = call
+                else:
+                    self.live_queue.append(call)
+                action = clean.pop('action')
+                out.append(event('live_act', id=call[0], action=action, callID=uid,
+                                 responseID=self.codec.response_id, **clean))
             messages = [m for m in messages if m['type'] != 'tool']
             tools = []
         if len(tools) > 1:
@@ -1165,12 +1232,12 @@ class Engine:
                 call = self.live_call
                 if not call or not isinstance(e.get('id'), str) or e['id'] != call[0]:
                     return []
-                self.live_call = None
+                self.live_call = self.live_queue.pop(0) if self.live_queue else None
                 status = e.get('status') if e.get('status') in ('posted', 'not_executed', 'rejected') else 'rejected'
                 observation = e.get('observation') if e.get('observation') in ('changed', 'unchanged', 'failed', 'unknown') else 'unknown'
                 details = dict(observation=observation,
                                outcome=str(e.get('outcome') or '')[:260],
-                               screen=str(e.get('digest') or '')[:2400],
+                               screen=str(e.get('digest') or '')[:3400],
                                app=str(e.get('app') or '')[:60],
                                window=str(e.get('window') or '')[:120])
                 return self.reply(call, status, True, details)

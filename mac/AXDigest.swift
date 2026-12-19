@@ -56,6 +56,39 @@ import ApplicationServices
         return lines.joined(separator: "\n")
     }
 
+    /// Relative readable-text view for the realtime operator: when only a few
+    /// lines changed, list just the added/removed lines; otherwise resend the
+    /// full text with an explicit marker. Generic across every app.
+    static func delta(previous: String, current: String) -> String {
+        if current.isEmpty { return "" }
+        if previous.isEmpty { return "可读文本（当前完整）：\n" + current }
+        let old = previous.components(separatedBy: "\n")
+        let now = current.components(separatedBy: "\n")
+        if old == now { return "可读文本与上一步完全相同，没有变化。" }
+        var remainingOld: [String: Int] = [:]
+        for line in old { remainingOld[line, default: 0] += 1 }
+        var added: [String] = []
+        for line in now {
+            if let n = remainingOld[line], n > 0 { remainingOld[line] = n - 1 } else { added.append(line) }
+        }
+        var remainingNew: [String: Int] = [:]
+        for line in now { remainingNew[line, default: 0] += 1 }
+        var removed: [String] = []
+        for line in old {
+            if let n = remainingNew[line], n > 0 { remainingNew[line] = n - 1 } else { removed.append(line) }
+        }
+        if added.isEmpty && removed.isEmpty { return "可读文本与上一步相同，没有变化。" }
+        let budget = max(10, now.count / 2)
+        if added.count + removed.count > budget {
+            return "可读文本（当前完整）：\n" + current
+        }
+        var out = ["可读文本变化（相对上一步，未列出的内容保持不变）："]
+        for line in added { out.append("+ " + line) }
+        for line in removed { out.append("- " + line) }
+        out.append("（当前可读文本共 \(now.count) 行）")
+        return out.joined(separator: "\n")
+    }
+
     private static func clean(_ raw: String?) -> String {
         guard let raw else { return "" }
         var text = raw.replacingOccurrences(of: "\u{FFFC}", with: " ")

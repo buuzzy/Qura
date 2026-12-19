@@ -145,6 +145,7 @@ import CoreGraphics
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: combo.code, keyDown: down) else { throw Problem("key") }
             event.flags = combo.flags
+            PointerOrigin.mark(event)
             event.postToPid(focus.pid)
             try await Task.sleep(nanoseconds: 25_000_000)
         }

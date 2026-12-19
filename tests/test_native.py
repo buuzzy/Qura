@@ -566,11 +566,15 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('think', tools)
         self.assertNotIn('task', tools)
         self.assertEqual(tools['desktop_act']['parameters']['properties']['action']['enum'],
-                         ['click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait'])
+                         ['click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect'])
+        self.assertIn('confirmed', tools['desktop_act']['parameters']['properties'])
         setup = self.e.handle(dict(type='open', model=GEMINI[0], desktop=True))[0]['payload']
         prompt = setup['setup']['systemInstruction']['parts'][0]['text']
         self.assertIn('desktop_act', prompt)
         self.assertIn('finish_task', prompt)
+        self.assertIn('status=confirm', prompt)
+        self.assertIn('confirmed=true', prompt)
+        self.assertIn('多个 desktop_act', prompt)
         self.assertNotIn('调用一次 task', prompt)
         legacy = {t['function']['name']: t['function'] for t in realtime.functions(False, desktop=True)}
         self.assertIn('click', legacy['locate_target']['parameters']['properties']['action']['enum'])
@@ -593,26 +597,60 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(result['response']['screen'], '[按钮] 出牌')
         self.assertEqual(result['response']['outcome'], '已点击控件 出牌')
         self.assertEqual(result['response']['observation'], 'changed')
-        self.assertEqual(self.e.live_call, None)
+        # d2 was queued behind d1, so it becomes the running call after d1's result.
+        self.assertEqual(self.e.live_call[0], 'd2')
+        done = self.e.handle(dict(type='op_result', id='d2', status='posted', observation='unchanged', outcome='等待'))
+        self.assertIsNone(self.e.live_call)
 
     def test_live_operator_rejects_bad_arguments_and_busy(self):
-        for args in [dict(action='click'), dict(action='click', target='删除文件'),
-                     dict(action='click', target='出牌', extra='x'), dict(action='run', target='x'),
-                     dict(action='press', keys='cmd+q'), dict(action='type', target='文档正文', text='a@b.com'),
-                     dict(action='open_app', app='/Applications/Edge.app'), dict(action='wait', target='x')]:
-            out = self.step('bad', name='desktop_act', **args)
+        bad = [dict(action='click'), dict(action='click', target='出牌', extra='x'), dict(action='run', target='x'),
+               dict(action='press', keys='cmd+q'), dict(action='type', target='文档正文', text='a@b.com'),
+               dict(action='open_app', app='/Applications/Edge.app'), dict(action='wait', target='x'),
+               dict(action='click', target='出牌', confirmed='yes')]
+        for i, args in enumerate(bad):
+            out = self.step('bad%d' % i, name='desktop_act', **args)
             self.assertFalse(any(e['type'] == 'live_act' for e in out), args)
             self.assertIsNone(self.e.live_call)
         events = self.step('d1', name='desktop_act', action='click', target='出牌')
         self.assertTrue(any(e['type'] == 'live_act' for e in events))
-        retry = self.step('d2', name='desktop_act', action='wait')
-        self.assertFalse(any(e['type'] == 'live_act' for e in retry))
-        busy = [e for e in retry if e['type'] == 'wire']
-        if busy:
-            self.assertEqual(busy[0]['payload']['toolResponse']['functionResponses'][0]['response']['status'], 'busy')
+        # Thinking cannot run while an operator action is outstanding.
+        retry = self.step('t2', name='think', question='下一步')
+        self.assertFalse(any(e['type'] == 'live_think' for e in retry))
+        closing = self.e.remote({'serverContent': {'turnComplete': True}})
+        busy = [e['payload']['toolResponse']['functionResponses'][0] for e in retry + closing if e['type'] == 'wire']
+        self.assertTrue(any(w['response']['status'] == 'busy' for w in busy))
         # A stale host result cannot answer a different call.
         self.assertEqual(self.e.handle(dict(type='op_result', id='other', status='posted')), [])
         self.assertIsNotNone(self.e.live_call)
+
+    def test_live_operator_sensitive_needs_confirmation(self):
+        first = self.step('s1', name='desktop_act', action='click', target='删除文件')
+        self.assertFalse(any(e['type'] == 'live_act' for e in first))
+        self.assertIsNone(self.e.live_call)
+        closing = self.e.remote({'serverContent': {'turnComplete': True}})
+        wires = [e['payload']['toolResponse']['functionResponses'][0] for e in first + closing if e['type'] == 'wire']
+        self.assertTrue(wires)
+        self.assertEqual(wires[0]['response']['status'], 'confirm')
+        self.assertIn('confirmed', wires[0]['response']['outcome'])
+        # Only after the user's explicit consent, the same call with confirmed=true runs.
+        again = self.step('s2', name='desktop_act', action='click', target='删除文件', confirmed=True)
+        act, = [e for e in again if e['type'] == 'live_act']
+        self.assertEqual((act['action'], act['target']), ('click', '删除文件'))
+        self.e.handle(dict(type='op_result', id='s2', status='posted', observation='changed', outcome='已点击控件 删除文件'))
+        # Menu paths with sensitive items follow the same gate.
+        menu = self.step('s3', name='desktop_act', action='menu', menu='文件>删除')
+        self.assertFalse(any(e['type'] == 'live_act' for e in menu))
+
+    def test_live_operator_inspect_is_readonly(self):
+        events = self.step('i1', name='desktop_act', action='inspect')
+        act, = [e for e in events if e['type'] == 'live_act']
+        self.assertEqual((act['action'], act['id']), ('inspect', 'i1'))
+        bad = self.step('i2', name='desktop_act', action='inspect', target='x')
+        self.assertFalse(any(e['type'] == 'live_act' for e in bad))
+        out = self.e.handle(dict(type='op_result', id='i1', status='posted', observation='unchanged',
+                                 outcome='已读取完整可读文本', digest='可读文本（当前完整）：\n[文本] 全部'))
+        self.assertTrue(any(e['type'] == 'wire' and '完整' in str(e['payload']) for e in out))
+        self.assertIsNone(self.e.live_call)
 
     def test_live_operator_finish_and_cancel(self):
         self.step('d1', name='desktop_act', action='wait')
@@ -656,18 +694,66 @@ class DesktopTests(unittest.TestCase):
         self.assertIsNone(self.e.think_call)
         self.assertEqual(self.e.handle(dict(type='think_result', id='t1', ok=True, advice='x')), [])
 
-    def test_live_operator_batch_runs_only_first(self):
+    def test_live_operator_batch_streams_chain(self):
         out = self.e.remote({'toolCall': {'functionCalls': [
             dict(id='a1', name='desktop_act', args=dict(action='click', target='红桃3')),
             dict(id='a2', name='desktop_act', args=dict(action='click', target='出牌')),
+            dict(id='t1', name='think', args=dict(question='下一步')),
+            dict(id='a3', name='desktop_act', args=dict(action='wait')),
         ]}})
         acts = [e for e in out if e['type'] == 'live_act']
-        self.assertEqual([a['target'] for a in acts], ['红桃3'])
+        self.assertEqual([a['target'] for a in acts], ['红桃3', '出牌'])
         self.assertEqual(self.e.live_call[0], 'a1')
+        self.assertEqual([c[0] for c in self.e.live_queue], ['a2'])
         self.assertNotIn('dismiss', [e['type'] for e in out])
-        second = [e for e in out if e['type'] == 'wire']
-        if second:
-            self.assertEqual(second[0]['payload']['toolResponse']['functionResponses'][0]['response']['status'], 'busy')
+        closing = self.e.remote({'serverContent': {'turnComplete': True}})
+        wires = [e['payload']['toolResponse']['functionResponses'][0] for e in out + closing if e['type'] == 'wire']
+        deferred = {w['id']: w['response']['status'] for w in wires}
+        self.assertEqual(deferred.get('t1'), 'deferred')
+        self.assertEqual(deferred.get('a3'), 'deferred')
+        # The host finishes a1, then a2; results are matched in order.
+        first = self.e.handle(dict(type='op_result', id='a1', status='posted', observation='changed',
+                                   outcome='已点击控件 红桃3', digest='+ [按钮·已选] 红桃3'))
+        first_wires = [e['payload']['toolResponse']['functionResponses'][0] for e in first if e['type'] == 'wire']
+        self.assertTrue(any(w['response']['status'] == 'posted' and '红桃3' in w['response']['outcome'] for w in first_wires))
+        self.assertEqual(self.e.live_call[0], 'a2')
+        self.assertEqual(self.e.live_queue, [])
+        second = self.e.handle(dict(type='op_result', id='a2', status='not_executed', observation='failed',
+                                    outcome='已点击控件 出牌'))
+        self.assertTrue(any(e['type'] == 'wire' and e['payload']['toolResponse']['functionResponses'][0]['response']['status'] == 'not_executed'
+                            for e in second))
+        self.assertIsNone(self.e.live_call)
+
+    def test_live_operator_batch_stops_chain_at_bad_call(self):
+        out = self.e.remote({'toolCall': {'functionCalls': [
+            dict(id='b1', name='desktop_act', args=dict(action='click', target='一万')),
+            dict(id='b2', name='desktop_act', args=dict(action='run', target='x')),
+            dict(id='b3', name='desktop_act', args=dict(action='wait')),
+        ]}})
+        acts = [e for e in out if e['type'] == 'live_act']
+        self.assertEqual([a['target'] for a in acts], ['一万'])
+        self.assertEqual(self.e.live_call[0], 'b1')
+        self.assertEqual(self.e.live_queue, [])
+        closing = self.e.remote({'serverContent': {'turnComplete': True}})
+        wires = {w['id']: w['response']['status']
+                 for e in out + closing if e['type'] == 'wire'
+                 for w in [e['payload']['toolResponse']['functionResponses'][0]]}
+        self.assertEqual(wires.get('b2'), 'rejected')
+        self.assertEqual(wires.get('b3'), 'deferred')
+        self.e.handle(dict(type='op_result', id='b1', status='posted', observation='changed', outcome='已点击控件 一万'))
+        self.assertIsNone(self.e.live_call)
+
+    def test_live_operator_cancel_clears_queued(self):
+        self.e.remote({'toolCall': {'functionCalls': [
+            dict(id='q1', name='desktop_act', args=dict(action='click', target='一筒')),
+            dict(id='q2', name='desktop_act', args=dict(action='click', target='二筒')),
+        ]}})
+        self.assertEqual([c[0] for c in self.e.live_queue], ['q2'])
+        cancel = self.step('c1', name='cancel_target')
+        ids = sorted(e['id'] for e in cancel if e['type'] == 'op_cancel')
+        self.assertEqual(ids, ['q1', 'q2'])
+        self.assertIsNone(self.e.live_call)
+        self.assertEqual(self.e.live_queue, [])
 
     def test_voice_task_delegates_and_reports_completion(self):
         first = self.step('t1', name='task', goal='打开文本编辑，新建空白文稿并写入春天的花园')

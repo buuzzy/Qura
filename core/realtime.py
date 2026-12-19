@@ -26,7 +26,7 @@ FIELD_ACTIONS = ('type_text', 'search')
 NAV_ACTIONS = ('go_back', 'go_forward')
 TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', 'task',
          'desktop_act', 'finish_task', 'think', *studio.ACTIONS)
-LIVE_ACTIONS = ('click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait')
+LIVE_ACTIONS = ('click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect')
 MAX_STEPS = 8  # cropped page or resource chain
 DESKTOP_STEPS = 16
 
@@ -52,9 +52,12 @@ PAGE_PROMPT = '\n本次只看用户框选的本地网页。要动手时用 page_
 VOICE_TASK_PROMPT = '''
 本次共享整个主屏。你能实时看到屏幕，并直接操作电脑。你是语音助手，也是实时操作者。
 - 用户询问、解释、征求建议时只回答，不操作。用户明确要求操作电脑（打开或切换应用、新建或编辑文稿、保存、点击、输入、操作本地游戏或互动页面等）时，直接用 desktop_act 逐步操作，不要推给后台，也不要说自己做不到。
-- 每轮只调用一次 desktop_act，等工具结果返回后再决定下一步；操作过程中不要出声解说每一步，直接调用工具即可，开始和结束时各用一句简短中文。
+- 每轮通常只调用一个 desktop_act，等工具结果返回后再决定下一步。只有后续几步完全确定、不依赖中间结果时（例如依次选牌再点确认、输入后再按回车），才可以在同一轮一次给出多个 desktop_act 调用：本机会按顺序逐个执行并把每一步结果分别返回，任何一步失败或界面没有变化就立即停下、取消剩余动作。拿不准的下一步只给一个。操作过程中不要出声解说每一步，直接调用工具即可，开始和结束时各用一句简短中文。
 - desktop_act 的 target 必须是刚刚在画面或“可读文本”里看到的唯一目标名称，优先原样使用可读文本里方括号后面的完整标签（例如 “[按钮] 出牌” 就写 出牌）；不要用坐标、序号、屏幕位置或模糊描述。
-- 每次工具结果都会附带最新“可读文本”（当前窗口的辅助功能文本）、应用名和操作结果。你的下一步必须基于最近一次工具结果和最新画面：已经成功的操作不要重复，失败的操作换一种方式或改用可读文本里的准确标签；状态没变化就调用 wait 后再看新文本。
+- 每次工具结果都会附带最新“可读文本”（当前窗口的辅助功能文本；相对上一步的变化只列出 + 新增行和 - 消失行，未列出的内容保持不变；标注“当前完整”时是整段文本），以及应用名和操作结果。你的下一步必须基于最近一次工具结果和最新画面：已经成功的操作不要重复，失败的操作换一种方式或改用可读文本里的准确标签。
+- 不确定界面有没有变化、或在等对方行动、页面加载时调用 wait：它会等到可读文本真正发生变化就立即返回 changed（最多约 8 秒），返回 unchanged 表示这段时间仍没变化，可以再 wait 或换别的方式。
+- 可读文本被截断或需要更完整的界面内容时，调用 desktop_act action=inspect（只读，不操作任何控件）：只返回当前窗口更完整的可读文本，之后仍按原计划继续。
+- 如果工具返回 status=confirm：说明这一步涉及删除、发送、提交、支付、安装、退出等敏感或不可逆操作，本机没有执行；先向用户说清并征得明确同意，用户同意后才用相同参数重试并加上 confirmed=true，用户没同意就停止。
 - 只要你在操作电脑，结束一个回合时要么调用 desktop_act（继续操作），要么调用 finish_task（结束）；不要不调用工具就用语音把任务草草收尾。
 - 持续性目标（多轮交互、等待对方、对局、直到出现最终结果）：一直观察和行动，直到目标真正达成为止，完成一小步不要停下来；目标包含“打完、赢下、直到出现……”时，只有画面明确出现最终结果才调用 finish_task。
 - 遇到需要推理、计算或多步规划的局面（规则博弈、复杂选择、取舍、算不清时），先调用 think 让决策顾问帮你推算；question 只写你当前要决定什么（一句话，不要抄整段可读文本，本机会自动附上最新可读文本和最近操作）。拿到建议后核对可读文本里的目标确实存在，再用 desktop_act 执行。
@@ -117,14 +120,15 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
             # The realtime model is the operator: it watches the live screen and
             # executes one verified action per call, receiving fresh readable text.
             calls.append({'name': 'desktop_act',
-                          'description': '在当前实时画面上执行一步操作，立即返回操作结果和最新可读文本。每轮只调用一次，等结果后再决定下一步。',
+                          'description': '在当前实时画面上执行一步操作，返回操作结果和最新可读文本（或其变化）。每轮通常只调用一次；后续几步完全确定的连续操作可以在同一轮给出多个调用，本机按顺序执行并在某步没生效时取消剩余。',
                           'parameters': {'type': obj, 'required': ['action'], 'properties': {
                               'action': {'type': string, 'enum': list(LIVE_ACTIONS)},
                               'target': {'type': string, 'description': 'click、double_click、type 必填：刚在画面或可读文本里看到的唯一目标名称，原样使用完整标签。'},
                               'text': {'type': string, 'description': '仅 type：要写入的文字，1至120字，不按回车。'},
                               'keys': {'type': string, 'description': '仅 press：按键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+s。'},
                               'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建。'},
-                              'app': {'type': string, 'description': '仅 open_app：应用名，不填路径。'}}}})
+                              'app': {'type': string, 'description': '仅 open_app：应用名，不填路径。'},
+                              'confirmed': {'type': 'BOOLEAN' if gemini else 'boolean', 'description': '仅当上一步因敏感操作返回 status=confirm、且用户已明确同意时才传 true。'}}}})
             calls.append({'name': 'finish_task',
                           'description': '目标真正达成、出现最终结果（如胜负揭晓）或确实无法继续时调用，结束本次桌面操作。操作过程中看到最终结果必须先调用本工具再说话。',
                           'parameters': {'type': obj, 'required': ['status', 'summary'], 'properties': {

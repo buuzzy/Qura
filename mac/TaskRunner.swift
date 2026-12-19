@@ -68,13 +68,35 @@ import Foundation
     /// actually on screen. Never throws: failures come back as data.
     func act(_ command: Command, target: String, source: ScreenSource, prefs: Preferences) async -> ActResult {
         let started = now()
-        let before = await readable(limit: 2400)
+        let before = await readable(limit: 3000)
         var outcome = ""
         var ok = true
+        if command.verb == "inspect" {
+            // Read-only zoom: return a fuller readable dump of the same window
+            // for moments when the per-step digest was truncated.
+            let full = await readable(limit: 6000)
+            let observation = full.digest == before.digest ? "unchanged" : "changed"
+            outcome = "已读取完整可读文本（共 \(full.digest.count) 字）"
+            Trace.log("op.settle", ["verb": "inspect", "ok": true, "obs": observation,
+                                    "ms": millis(started), "outcome": outcome])
+            record(command, ok: true, outcome: outcome)
+            return ActResult(ok: true, outcome: outcome, digest: full.digest,
+                             app: full.app, window: full.window, observation: observation)
+        }
+        if command.verb == "wait" {
+            // Event-driven wait: block until the readable window text actually
+            // changes (or the timeout passes) instead of sleeping a fixed time.
+            let waited = await waitForChange(previous: before.digest, limit: 3000)
+            let observation = waited.changed ? "changed" : "unchanged"
+            outcome = waited.changed ? "画面已发生变化，已重新读取" : "等待约 8 秒画面仍没有变化"
+            Trace.log("op.settle", ["verb": "wait", "ok": true, "obs": observation,
+                                    "ms": millis(started), "outcome": outcome])
+            record(command, ok: true, outcome: outcome)
+            return ActResult(ok: true, outcome: outcome, digest: waited.digest,
+                             app: waited.app, window: waited.window, observation: observation)
+        }
         do {
-            if command.verb == "wait" {
-                outcome = "已等待并重新读取画面"
-            } else if command.verb == "type" {
+            if command.verb == "type" {
                 outcome = try await type(command.arg, target: target, source: source)
             } else {
                 outcome = try await execute(command, source: source, prefs: prefs)
@@ -86,20 +108,48 @@ import Foundation
         } catch {
             ok = false; outcome = Problem(problemCode(error)).label
         }
-        let settled = await settle(previous: before.digest, limit: 2400)
-        var observation = command.verb == "wait" ? (settled.changed ? "changed" : "unchanged")
-            : (settled.changed ? "changed" : (ok ? "unchanged" : "failed"))
-        if ok && !settled.changed && command.verb != "wait" {
+        let settled = await settle(previous: before.digest, limit: 3000)
+        var observation = settled.changed ? "changed" : (ok ? "unchanged" : "failed")
+        if ok && !settled.changed {
             outcome += "（界面没有变化，这一步可能没有生效：请看可读文本里的提示，不要原样重复）"
             observation = "unchanged"
         }
         Trace.log("op.settle", ["verb": command.verb, "ok": ok, "obs": observation,
                                 "ms": millis(started), "outcome": String(outcome.prefix(80))])
-        let record = "\(command.summary) → " + (ok ? String(outcome.prefix(60)) : "失败：" + String(outcome.prefix(60)))
-        opRecent.append(record)
-        if opRecent.count > 10 { opRecent.removeFirst(opRecent.count - 10) }
+        record(command, ok: ok, outcome: outcome)
         return ActResult(ok: ok, outcome: outcome, digest: settled.digest,
                          app: settled.app, window: settled.window, observation: observation)
+    }
+
+    private func record(_ command: Command, ok: Bool, outcome: String) {
+        let line = "\(command.summary) → " + (ok ? String(outcome.prefix(60)) : "失败：" + String(outcome.prefix(60)))
+        opRecent.append(line)
+        if opRecent.count > 10 { opRecent.removeFirst(opRecent.count - 10) }
+    }
+
+    /// Event-driven wait: poll the window's readable text until it changes,
+    /// then let it settle briefly so a multi-step transition finishes as one
+    /// observation. Returns as soon as the new state is stable.
+    private func waitForChange(previous: String, limit: Int, timeout: TimeInterval = 8.0)
+        async -> (digest: String, app: String, window: String, changed: Bool) {
+        let start = now()
+        var latest = await readable(limit: limit)
+        var last = latest.digest
+        var changed = last != previous
+        var lastChange = start
+        while now() - start < timeout {
+            if Task.isCancelled { break }
+            if changed && now() - lastChange >= 0.24 { break }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            let current = await readable(limit: limit)
+            latest = current
+            if current.digest != last {
+                last = current.digest
+                lastChange = now()
+                if !changed { changed = true }
+            }
+        }
+        return (latest.digest, latest.app, latest.window, changed)
     }
 
     /// Generic deliberation tool: hand the current decision question, the fresh
@@ -107,7 +157,7 @@ import Foundation
     /// return its short recommendation. The live model still chooses and acts.
     func think(_ question: String, prefs: Preferences) async -> (ok: Bool, advice: String) {
         let started = now()
-        let info = await readable(limit: 2400)
+        let info = await readable(limit: 3000)
         var lines = ["现在要决定的事：\(question)", "应用：\(info.app)　窗口：\(info.window)"]
         if info.digest.isEmpty {
             lines.append("当前窗口可读文本：无")
@@ -153,7 +203,7 @@ import Foundation
         var changed = latest.digest != previous
         if changed { last = latest.digest }
         var lastChange = start
-        while now() - start < 2.6 {
+        while now() - start < 3.2 {
             if Task.isCancelled { break }
             try? await Task.sleep(nanoseconds: 90_000_000)
             let current = await readable(limit: limit)
@@ -631,6 +681,8 @@ import Foundation
             down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
             up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
         }
+        PointerOrigin.mark(down)
+        PointerOrigin.mark(up)
         down.postToPid(pid)
         up.postToPid(pid)
     }

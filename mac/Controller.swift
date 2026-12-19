@@ -29,13 +29,25 @@ import AppKit
     private var lastInput: TimeInterval = 0
     private var lastFrame: TimeInterval = 0
     private var lastMeter: TimeInterval = 0
-    // Realtime operator: one in-flight action at a time, executed locally by
-    // TaskRunner.act while the live model keeps watching the shared screen.
+    // Realtime operator: actions run one at a time, executed locally by
+    // TaskRunner.act while the live model keeps watching the shared screen. A
+    // streamed turn may queue several actions; the queue stops at the first
+    // miss or window switch. A real user's mouse/keyboard takes over at once.
+    private struct PendingAct {
+        let id: String
+        let action: String
+        let target: String
+        let command: Command
+    }
     private var liveCall: String?
     private var thinkCall: String?
     private var operatorActive = false
     private var operatorWork: Task<Void, Never>?
     private var operatorWatch: Task<Void, Never>?
+    private var opQueue: [PendingAct] = []
+    private var opBaseline = ""
+    private var opLastDigest = ""
+    private var takeoverWatch: Any?
     private var lastOpTick: TimeInterval = 0
     private var nudgeStreak = 0
     private var operatorStep = 0
@@ -336,9 +348,11 @@ import AppKit
         } catch { coreFailed("core") }
     }
     private func resetOperator(cancelled: Bool) {
-        let wasActive = operatorActive || liveCall != nil || thinkCall != nil
+        let wasActive = operatorActive || liveCall != nil || thinkCall != nil || !opQueue.isEmpty
         operatorWork?.cancel(); operatorWork = nil
         operatorWatch?.cancel(); operatorWatch = nil
+        stopTakeoverWatch()
+        opQueue.removeAll(); opBaseline = ""; opLastDigest = ""
         nudgeStreak = 0; operatorStep = 0
         liveCall = nil; thinkCall = nil; operatorActive = false
         source?.stream.minInterval = 1
@@ -346,15 +360,16 @@ import AppKit
             Trace.log("task.done", ["id": "", "status": "cancelled", "summary": "已取消"])
         }
     }
-    private func actionLabel(_ action: String, _ packet: Packet) -> String {
+    private func actionLabel(_ action: String, _ target: String, _ arg: String = "") -> String {
         switch action {
-        case "click": return "点击「\(packet["target"] as? String ?? "")」"
-        case "double_click": return "双击「\(packet["target"] as? String ?? "")」"
+        case "click": return "点击「\(target)」"
+        case "double_click": return "双击「\(target)」"
         case "type": return "输入文字"
-        case "press": return "按键 \(packet["keys"] as? String ?? "")"
-        case "menu": return "菜单 \(packet["menu"] as? String ?? "")"
-        case "open_app": return "打开 \(packet["app"] as? String ?? "")"
-        case "wait": return "观察画面，等待变化"
+        case "press": return "按键 \(arg)"
+        case "menu": return "菜单 \(arg)"
+        case "open_app": return "打开 \(arg)"
+        case "wait": return "等待画面变化"
+        case "inspect": return "读取完整界面文本"
         default: return action
         }
     }
@@ -362,6 +377,44 @@ import AppKit
         lastOpTick = now()
         nudgeStreak = 0
         if operatorWatch == nil, operatorActive { startOperatorWatch() }
+    }
+    /// Physical input wins: any mouse or keyboard event that was not injected
+    /// by this app cancels the running action and the queued chain, tells the
+    /// model to stop operating, and leaves the screen to the user.
+    private func startTakeoverWatch() {
+        guard takeoverWatch == nil else { return }
+        takeoverWatch = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, self.phase == .live, self.operatorActive,
+                      !PointerOrigin.isOwn(event.cgEvent) else { return }
+                self.userTakeover()
+            }
+        }
+    }
+    private func stopTakeoverWatch() {
+        if let watch = takeoverWatch { NSEvent.removeMonitor(watch); takeoverWatch = nil }
+    }
+    private func userTakeover() {
+        guard phase == .live, operatorActive else { return }
+        let running = liveCall
+        let dropped = ([running].compactMap { $0 }) + opQueue.map { $0.id }
+        Trace.log("op.takeover", ["call": running ?? "", "queued": opQueue.count])
+        operatorWork?.cancel(); operatorWork = nil
+        operatorWatch?.cancel(); operatorWatch = nil
+        stopTakeoverWatch()
+        opQueue.removeAll(); liveCall = nil; thinkCall = nil
+        opBaseline = ""; opLastDigest = ""; nudgeStreak = 0
+        operatorActive = false
+        source?.stream.minInterval = 1
+        Trace.log("task.done", ["id": "", "status": "failed", "summary": "用户接管操作"])
+        for id in dropped {
+            send(["type": "op_result", "id": id, "status": "not_executed", "observation": "failed",
+                  "outcome": id == running ? "用户接管了鼠标或键盘，当前操作已停止"
+                                           : "用户接管了鼠标或键盘，排队动作已取消", "digest": ""])
+        }
+        send(["type": "text", "text": "【系统通知】用户接管了鼠标或键盘，当前桌面操作已停止。除非用户明确要求继续，不要继续调用 desktop_act。"])
+        message("你已接管操作，任务已停止", duration: 4)
     }
     /// A realtime model can end its turn with speech alone in the middle of an
     /// operation. Since the host owns the loop, nudge it to continue with a
@@ -399,19 +452,16 @@ import AppKit
             }
             return
         }
-        guard liveCall == nil, thinkCall == nil else {
-            send(["type": "op_result", "id": id, "status": "rejected", "outcome": "上一步操作还在执行，请等待结果"])
+        guard thinkCall == nil else {
+            send(["type": "op_result", "id": id, "status": "rejected", "outcome": "正在等待思考结果，请拿到建议后再操作"])
             return
         }
-        liveCall = id
         if !operatorActive {
             operatorActive = true
             source.stream.minInterval = 0.32
             runner.beginOperator()
+            startTakeoverWatch()
         }
-        touchOperator()
-        operatorStep += 1
-        bar.render(.live, "正在执行任务", detail: "第 \(operatorStep) 步 · " + actionLabel(action, packet), busy: true)
         let target = packet["target"] as? String ?? ""
         let verb = action
         var arg = ""
@@ -421,31 +471,74 @@ import AppKit
         case "press": arg = packet["keys"] as? String ?? ""
         case "menu": arg = packet["menu"] as? String ?? ""
         case "open_app": arg = packet["app"] as? String ?? ""
-        case "wait": break
+        case "wait", "inspect": break
         default:
-            liveCall = nil
             send(["type": "op_result", "id": id, "status": "rejected", "outcome": "不支持的操作 \(action)"])
             return
         }
-        let command = Command(verb: verb, arg: arg)
-        let prefs = self.prefs
         let hint = action == "type" ? target : ""
-        Trace.log("op.request", ["id": id, "action": action, "arg": String(arg.prefix(80))])
+        opQueue.append(PendingAct(id: id, action: action, target: hint, command: Command(verb: verb, arg: arg)))
+        touchOperator()
+        pumpOperator()
+    }
+    /// Start the next queued action when the operator is idle.
+    private func pumpOperator() {
+        guard liveCall == nil, phase == .live, chat == nil, operatorActive, let source else { return }
+        guard !opQueue.isEmpty else { operatorWork = nil; return }
+        let next = opQueue.removeFirst()
+        liveCall = next.id
+        operatorStep += 1
+        bar.render(.live, "正在执行任务",
+                   detail: "第 \(operatorStep) 步 · " + actionLabel(next.action, next.target, next.command.arg), busy: true)
+        Trace.log("op.request", ["id": next.id, "action": next.action, "arg": String(next.command.arg.prefix(80)),
+                                 "queued": opQueue.count])
+        let prefs = self.prefs
+        let runner = self.runner
         operatorWork?.cancel()
         operatorWork = Task { [weak self] in
-            guard let self else { return }
-            let result = await self.runner.act(command, target: hint, source: source, prefs: prefs)
-            guard !Task.isCancelled, self.liveCall == id, self.phase == .live else { return }
-            self.liveCall = nil
-            self.touchOperator()
-            self.bar.render(.live, "正在执行任务",
-                            detail: (result.ok ? "✓ " : "✗ ") + String(result.outcome.prefix(48)), busy: true)
-            Trace.log("op.result", ["id": id, "ok": result.ok, "obs": result.observation,
-                                    "outcome": String(result.outcome.prefix(100)), "digest": result.digest.count])
-            self.send(["type": "op_result", "id": id, "status": result.ok ? "posted" : "not_executed",
-                       "observation": result.observation, "outcome": String(result.outcome.prefix(240)),
-                       "digest": result.digest, "app": result.app, "window": result.window])
+            let result = await runner.act(next.command, target: next.target, source: source, prefs: prefs)
+            guard let self, !Task.isCancelled, self.liveCall == next.id, self.phase == .live else { return }
+            self.finishedOperatorStep(next, result)
         }
+    }
+    private func finishedOperatorStep(_ done: PendingAct, _ result: TaskRunner.ActResult) {
+        liveCall = nil
+        touchOperator()
+        let windowKey = result.app + "｜" + result.window
+        let wasFirst = opBaseline.isEmpty
+        if wasFirst { opBaseline = windowKey }
+        let screen = AXDigest.delta(previous: opLastDigest, current: result.digest)
+        if !result.digest.isEmpty { opLastDigest = result.digest }
+        bar.render(.live, "正在执行任务",
+                   detail: (result.ok ? "✓ " : "✗ ") + String(result.outcome.prefix(48)), busy: true)
+        Trace.log("op.result", ["id": done.id, "ok": result.ok, "obs": result.observation,
+                                "outcome": String(result.outcome.prefix(100)), "digest": result.digest.count,
+                                "queued": opQueue.count])
+        send(["type": "op_result", "id": done.id, "status": result.ok ? "posted" : "not_executed",
+              "observation": result.observation, "outcome": String(result.outcome.prefix(240)),
+              "digest": screen, "app": result.app, "window": result.window])
+        // Streaming guard: cancel a queued chain at the first miss or when the
+        // bound window changed under it, and report each cancelled call.
+        let ineffective = result.ok && result.observation == "unchanged"
+            && done.command.verb != "wait" && done.command.verb != "inspect"
+        let switched = !wasFirst && windowKey != opBaseline
+        if !opQueue.isEmpty {
+            if !result.ok || ineffective || switched {
+                let why = !result.ok ? "上一步「\(done.command.summary)」没有成功"
+                    : (ineffective ? "上一步「\(done.command.summary)」没有让界面变化" : "窗口已切换")
+                let dropped = opQueue
+                opQueue.removeAll()
+                for item in dropped {
+                    Trace.log("op.cancel", ["id": item.id, "why": "chain_stopped"])
+                    send(["type": "op_result", "id": item.id, "status": "not_executed", "observation": "failed",
+                          "outcome": "\(why)，本机已取消后续排队动作；请根据最新可读文本重新决定", "digest": ""])
+                }
+            } else {
+                pumpOperator()
+                return
+            }
+        }
+        if opQueue.isEmpty { opBaseline = "" }
     }
     private func liveThink(_ packet: Packet) {
         guard phase == .live, chat == nil, prefs.allowClick, let source,
@@ -464,6 +557,7 @@ import AppKit
             operatorActive = true
             source.stream.minInterval = 0.32
             runner.beginOperator()
+            startTakeoverWatch()
         }
         touchOperator()
         self.bar.render(.live, "正在思考", detail: "请教决策顾问：" + String(question.prefix(36)), busy: true)
@@ -925,7 +1019,9 @@ import AppKit
             liveThink(packet)
         case "op_cancel":
             Trace.log("op.cancel", ["id": packet["id"] ?? ""])
+            // The engine cancels every outstanding operator call at once.
             operatorWork?.cancel(); operatorWork = nil
+            opQueue.removeAll(); opBaseline = ""; opLastDigest = ""
             liveCall = nil; thinkCall = nil
         case "operator_done":
             operatorDone(packet)

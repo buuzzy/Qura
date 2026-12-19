@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>麻将 · 二人单局</title>
+<style>
+  :root { --felt:#0e5b46; --felt2:#0a4636; --tile:#fffdf3; --ink:#26221a; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:radial-gradient(circle at 50% 30%, #14705a 0%, var(--felt) 45%, var(--felt2) 100%);
+         color:#f4ecd8; font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; display:flex; justify-content:center; padding:18px; }
+  .table { width:min(980px,100%); display:flex; flex-direction:column; gap:12px; }
+  header { display:flex; flex-direction:column; gap:6px; align-items:center; text-align:center; }
+  #title { font-size:22px; font-weight:700; letter-spacing:2px; color:#ffe9b0; }
+  #status { font-size:21px; font-weight:700; padding:8px 22px; border-radius:999px; background:rgba(0,0,0,.28); border:1px solid rgba(255,233,176,.35); min-width:360px; max-width:96%; }
+  #status.myturn { background:#1c7c5f; border-color:#ffe9b0; color:#fff6da; box-shadow:0 0 18px rgba(255,233,176,.35); }
+  #status.ron { background:#b3261e; border-color:#ffe9b0; color:#fff; box-shadow:0 0 18px rgba(255,120,120,.45); }
+  #status.ended { background:#5a4a12; color:#ffe9b0; }
+  #info { font-size:15px; color:#cfe8d9; }
+  #events { font-size:15px; color:#d8efe2; min-height:22px; text-align:center; padding:5px 10px; background:rgba(0,0,0,.14); border-radius:8px; }
+  .seats { display:flex; justify-content:center; gap:22px; font-size:15px; color:#cfe8d9; }
+  .seat { padding:5px 16px; border-radius:8px; background:rgba(0,0,0,.18); }
+  #hand { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; padding:14px 10px; min-height:112px;
+          background:rgba(0,0,0,.16); border-radius:14px; }
+  button.tile { width:58px; height:82px; border-radius:9px; border:2px solid #d9cfae; background:linear-gradient(#ffffff,#f4efd9);
+                color:var(--ink); font-size:22px; font-weight:800; cursor:pointer; display:flex; align-items:center; justify-content:center;
+                box-shadow:0 4px 0 #b7ab84, 0 6px 10px rgba(0,0,0,.28); transition:transform .08s, box-shadow .08s; padding:0; line-height:1; font-family:inherit; }
+  button.tile:hover:not(:disabled) { transform:translateY(-5px); box-shadow:0 9px 0 #b7ab84, 0 10px 14px rgba(0,0,0,.3); }
+  button.tile:disabled { opacity:.5; cursor:default; }
+  button.tile.drawn { outline:4px solid #ffd75e; outline-offset:2px; }
+  button.tile.wan { color:#b3261e; } button.tile.tiao { color:#1f7a3d; } button.tile.tong { color:#1b5fb3; }
+  #actions { display:flex; justify-content:center; gap:14px; min-height:58px; align-items:center; }
+  button.act { font-size:23px; font-weight:800; padding:10px 34px; border-radius:12px; border:none; cursor:pointer; font-family:inherit; }
+  #hu { background:linear-gradient(#ffcf4d,#f0a51c); color:#5a2c00; box-shadow:0 4px 0 #a86a00, 0 6px 14px rgba(0,0,0,.3); }
+  #hu:hover { filter:brightness(1.06); }
+  #pass { background:transparent; color:#ffe9b0; border:1px solid #ffe9b0; box-shadow:none; font-size:18px; padding:8px 26px; }
+  #pass:hover { background:rgba(255,233,176,.12); }
+  #result { text-align:center; font-size:21px; font-weight:700; color:#ffe9b0; min-height:34px; display:flex; gap:16px; justify-content:center; align-items:center; }
+  #again { font-size:16px; padding:8px 22px; border-radius:10px; border:1px solid #ffe9b0; background:transparent; color:#ffe9b0; cursor:pointer; font-family:inherit; }
+</style>
+</head>
+<body>
+<div class="table">
+  <header>
+    <div id="title">麻将 · 二人单局（你 vs 东家，可自摸或胡东家打出的牌）</div>
+    <div id="status" role="status">发牌中…</div>
+    <div id="info"></div>
+  </header>
+  <div class="seats"><div class="seat" id="seat1">东家 · 手牌 13 张</div></div>
+  <div id="events"></div>
+  <section id="hand" aria-label="你的手牌"></section>
+  <div id="actions"></div>
+  <div id="result"></div>
+</div>
+<script>
+(function(){
+  const SUITS = ['万','条','筒'];
+  const NUMS = ['一','二','三','四','五','六','七','八','九'];
+  const PLAYER = 0, AI = 1;
+  function name(t){ return NUMS[t % 9] + SUITS[Math.floor(t / 9)]; }
+  function suitClass(t){ return ['wan','tiao','tong'][Math.floor(t / 9)]; }
+  let S = null;
+  let timers = [];
+  function later(fn, ms){ timers.push(setTimeout(fn, ms)); }
+  function clearTimers(){ timers.forEach(clearTimeout); timers = []; }
+  function shuffle(a){ for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } }
+  function countsOf(hand){ const c = new Array(27).fill(0); hand.forEach(t => c[t]++); return c; }
+  function canMeld(c){
+    let i = c.findIndex(v => v > 0);
+    if (i < 0) return true;
+    if (c[i] >= 3){
+      c[i] -= 3;
+      const ok = canMeld(c);
+      c[i] += 3;
+      if (ok) return true;
+    }
+    const rank = i % 9;
+    if (rank <= 6 && c[i + 1] > 0 && c[i + 2] > 0){
+      c[i]--; c[i + 1]--; c[i + 2]--;
+      const ok = canMeld(c);
+      c[i]++; c[i + 1]++; c[i + 2]++;
+      if (ok) return true;
+    }
+    return false;
+  }
+  function isWin(hand){
+    if (hand.length % 3 !== 2) return false;
+    const c = countsOf(hand);
+    for (let i = 0; i < 27; i++){
+      if (c[i] >= 2){
+        c[i] -= 2;
+        const ok = canMeld(c);
+        c[i] += 2;
+        if (ok) return true;
+      }
+    }
+    return false;
+  }
+  function chooseDiscard(hand){
+    const c = countsOf(hand);
+    let best = 0, bestScore = 1e9;
+    for (let k = 0; k < hand.length; k++){
+      const t = hand[k], base = Math.floor(t / 9) * 9, r = t % 9;
+      let score = 0;
+      for (let d = -2; d <= 2; d++){
+        const rr = r + d;
+        if (rr < 0 || rr > 8) continue;
+        const n = base + rr;
+        const times = c[n] - (d === 0 ? 1 : 0);
+        if (times > 0) score += (d === 0 ? 3 : (Math.abs(d) === 1 ? 2 : 1)) * Math.min(times, 2);
+      }
+      if (r === 0 || r === 8) score -= 0.4;
+      score += Math.random() * 0.2;
+      if (score < bestScore){ bestScore = score; best = k; }
+    }
+    return best;
+  }
+
+  function startGame(){
+    clearTimers();
+    const deck = [];
+    for (let t = 0; t < 27; t++) for (let k = 0; k < 4; k++) deck.push(t);
+    shuffle(deck);
+    S = { deck, hands: [[], []], discards: [[], []], phase: 'dealing', myTurn: false, ended: false,
+          drawn: -1, canWin: false, pendingRon: -1, recent: [], result: '' };
+    for (let k = 0; k < 13; k++){ S.hands[PLAYER].push(deck.pop()); S.hands[AI].push(deck.pop()); }
+    S.hands[PLAYER].sort((a, b) => a - b);
+    render();
+    later(function(){ drawFor(PLAYER); }, 300);
+  }
+  function pushRecent(text){ S.recent.push(text); if (S.recent.length > 6) S.recent.shift(); }
+  function finish(result){
+    S.ended = true; S.myTurn = false; S.canWin = false; S.phase = 'ended'; S.result = result; render();
+    timers.forEach(clearTimeout); timers = [];
+  }
+  function drawFor(p){
+    if (S.ended) return;
+    if (S.deck.length === 0){ finish('结果：流局，牌墙已摸完，本局未分出胜负。'); return; }
+    const t = S.deck.pop();
+    S.hands[p].push(t);
+    S.hands[p].sort((a, b) => a - b);
+    if (p === PLAYER){
+      S.drawn = t; S.myTurn = true; S.phase = 'myturn';
+      S.canWin = isWin(S.hands[PLAYER]);
+      render();
+    } else {
+      aiAct();
+    }
+  }
+  function aiAct(){
+    if (S.ended) return;
+    S.myTurn = false; S.phase = 'ai';
+    if (isWin(S.hands[AI])){ finish('结果：东家自摸胡牌，你输了。'); return; }
+    const k = chooseDiscard(S.hands[AI]);
+    const t = S.hands[AI].splice(k, 1)[0];
+    S.discards[AI].push(t);
+    pushRecent('东家 打出 ' + name(t));
+    if (isWin(S.hands[PLAYER].concat([t]))){
+      // Ron opportunity: wait for the player to claim 胡牌 or pass.
+      S.pendingRon = t; S.phase = 'ron'; S.myTurn = false; render();
+      return;
+    }
+    render();
+    later(function(){
+      if (S.ended) return;
+      if (S.deck.length === 0){ finish('结果：流局，牌墙已摸完，本局未分出胜负。'); return; }
+      drawFor(PLAYER);
+    }, 210);
+  }
+  function onDiscard(index){
+    if (!S || S.ended || S.phase !== 'myturn') return;
+    const hand = S.hands[PLAYER];
+    if (index < 0 || index >= hand.length) return;
+    const t = hand.splice(index, 1)[0];
+    S.discards[PLAYER].push(t);
+    pushRecent('你 打出 ' + name(t));
+    S.myTurn = false; S.canWin = false; S.drawn = -1; S.phase = 'ai';
+    render();
+    later(function(){ aiAct(); }, 190);
+  }
+  function onHu(){
+    if (!S || S.ended) return;
+    if (S.phase === 'myturn' && S.canWin){
+      pushRecent('你 自摸 ' + name(S.drawn)); finish('结果：你自摸胡牌，获胜！');
+    } else if (S.phase === 'ron' && S.pendingRon >= 0){
+      pushRecent('你 胡了东家打出的 ' + name(S.pendingRon)); finish('结果：你胡牌了，获胜！');
+    }
+  }
+  function onPass(){
+    if (!S || S.ended || S.phase !== 'ron') return;
+    S.pendingRon = -1; S.phase = 'ai'; render();
+    later(function(){
+      if (S.ended) return;
+      if (S.deck.length === 0){ finish('结果：流局，牌墙已摸完，本局未分出胜负。'); return; }
+      drawFor(PLAYER);
+    }, 200);
+  }
+
+  const $ = id => document.getElementById(id);
+  function render(){
+    const status = $('status'), info = $('info'), events = $('events'), handEl = $('hand'),
+          actions = $('actions'), result = $('result');
+    if (!S){ status.textContent = '发牌中…'; return; }
+    status.className = '';
+    $('seat1').textContent = '东家 · 手牌 ' + S.hands[AI].length + ' 张';
+    info.textContent = '牌墙剩余：' + S.deck.length + ' 张 · 你的手牌：' + S.hands[PLAYER].length + ' 张';
+    events.textContent = S.recent.length ? ('最近出牌：' + S.recent.join('；')) : '最近出牌：暂无';
+
+    if (S.ended){
+      status.textContent = '本局结束'; status.className = 'ended';
+    } else if (S.phase === 'ron'){
+      status.textContent = '东家打出 ' + name(S.pendingRon) + '，你可以胡牌：点击「胡牌」；或点击「过」放弃';
+      status.className = 'ron';
+    } else if (S.phase === 'myturn' && S.myTurn){
+      status.textContent = S.canWin ? ('轮到你出牌：可以自摸胡牌（点击「胡牌」），或点击一张手牌打出')
+                                    : ('轮到你出牌（刚摸到 ' + name(S.drawn) + '），请点击一张手牌打出');
+      status.className = 'myturn';
+    } else if (S.phase === 'dealing'){
+      status.textContent = '发牌中…';
+    } else {
+      status.textContent = '东家出牌中…';
+    }
+
+    handEl.innerHTML = '';
+    const hand = S.hands[PLAYER];
+    const canDiscard = S.phase === 'myturn' && S.myTurn && !S.ended;
+    let drawnIdx = -1;
+    if (S.drawn >= 0 && S.phase === 'myturn'){ for (let i = hand.length - 1; i >= 0; i--) if (hand[i] === S.drawn){ drawnIdx = i; break; } }
+    hand.forEach(function(t, i){
+      const b = document.createElement('button');
+      b.className = 'tile ' + suitClass(t) + (i === drawnIdx ? ' drawn' : '');
+      b.textContent = name(t);
+      b.setAttribute('aria-label', name(t));
+      b.disabled = !canDiscard;
+      b.addEventListener('click', function(){ onDiscard(i); });
+      handEl.appendChild(b);
+    });
+
+    actions.innerHTML = '';
+    if (!S.ended && S.phase === 'myturn' && S.canWin){
+      const hu = document.createElement('button');
+      hu.id = 'hu'; hu.className = 'act'; hu.textContent = '胡牌'; hu.setAttribute('aria-label', '胡牌');
+      hu.addEventListener('click', onHu);
+      actions.appendChild(hu);
+    } else if (!S.ended && S.phase === 'ron'){
+      const hu = document.createElement('button');
+      hu.id = 'hu'; hu.className = 'act'; hu.textContent = '胡牌'; hu.setAttribute('aria-label', '胡牌');
+      hu.addEventListener('click', onHu);
+      actions.appendChild(hu);
+      const pass = document.createElement('button');
+      pass.id = 'pass'; pass.className = 'act'; pass.textContent = '过'; pass.setAttribute('aria-label', '过');
+      pass.addEventListener('click', onPass);
+      actions.appendChild(pass);
+    }
+    result.innerHTML = '';
+    if (S.ended){
+      const line = document.createElement('span');
+      line.textContent = S.result;
+      result.appendChild(line);
+      const again = document.createElement('button');
+      again.id = 'again'; again.textContent = '再来一局'; again.setAttribute('aria-label', '再来一局');
+      again.addEventListener('click', startGame);
+      result.appendChild(again);
+    }
+  }
+  startGame();
+})();
+</script>
+</body>
+</html>
