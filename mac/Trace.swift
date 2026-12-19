@@ -12,7 +12,15 @@ enum Trace {
         return dir.appendingPathComponent("trace.jsonl")
     }()
 
+    // Diagnostics are opt-in for this launch only, independent of the user's timeline.
+    private static let lock = NSLock()
+    private static var recording = false
+    static var enabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return recording }
+        set { lock.lock(); defer { lock.unlock() }; recording = newValue }
+    }
     static func log(_ event: String, _ fields: [String: Any] = [:]) {
+        guard enabled else { return }
         var body: [String: Any] = ["ts": Date().timeIntervalSince1970, "event": event]
         for (key, value) in fields { body[key] = value }
         guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else { return }

@@ -10,15 +10,24 @@ import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
+from time import monotonic
 
 if __package__:
-    from .ground import HOLO, QWEN, InvalidPoint, parse, request, target_text
-    from .realtime import APP_ACTIONS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from .compatible import ChatCodec
+    from .ground import Grounding, InvalidPoint, parse, request, target_text
+    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
 else:
     # The host starts Python in isolated mode (-I) and does not rely on the cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from ground import HOLO, QWEN, InvalidPoint, parse, request, target_text
-    from realtime import APP_ACTIONS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from compatible import ChatCodec
+    from ground import Grounding, InvalidPoint, parse, request, target_text
+    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+
+if __package__:
+    from . import studio
+else:
+    import studio
 
 SENSITIVE = re.compile(
     r'支付|购买|转账|付款|交易|密码|验证码|授权|允许|删除|清空|废纸篓|发送|提交|发布|确认订单|'
@@ -54,6 +63,92 @@ def plain_input(value):
         r'token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:', text)
 
 
+# Native v2 rows carry filtered names and state, never raw values or OS identifiers.
+CONTROL_ACTIONS = {
+    **{role: ('click', 'hover') for role in ('AXButton', 'AXRadioButton', 'AXCheckBox', 'AXPopUpButton',
+                                              'AXLink', 'AXDisclosureTriangle', 'AXMenuButton')},
+    'AXTextField': ('type_text',), 'AXTextArea': ('type_text',), 'AXSearchField': ('search',),
+}
+
+
+def control_index(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 150:
+        return ()
+    result, seen, identities = [], set(), set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return ()
+        role, x, y = row.get('role'), row.get('x'), row.get('y')
+        if (not isinstance(role, str) or role not in CONTROL_ACTIONS or
+                not all(type(n) is int and 0 <= n <= 1000 for n in (x, y)) or (x, y) == (0, 0)):
+            return ()
+        if (x, y) in seen:
+            return ()
+        seen.add((x, y))
+        info = dict(role=role, x=x, y=y)
+        identity = row.get('node')
+        if identity is not None:
+            name = row.get('name')
+            if (not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{32}', identity) or identity in identities
+                    or not isinstance(name, str) or not 1 <= len(name) <= 48 or not name.isprintable()
+                    or not name.strip() or SENSITIVE.search(normalized(name))
+                    or type(row.get('enabled')) is not bool or type(row.get('depth')) is not int
+                    or not 0 <= row['depth'] <= 64):
+                return ()
+            identities.add(identity)
+            info.update(name=name, depth=row['depth'], enabled=row['enabled'])
+            for flag in ('focused', 'selected', 'expanded', 'empty', 'native'):
+                if type(row.get(flag)) is bool:
+                    info[flag] = row[flag]
+            if row.get('parent') in ('AXGroup', 'AXToolbar', 'AXWebArea', 'AXWindow', 'AXList', 'AXTable', 'AXScrollArea', 'AXRow', 'AXMenu', 'AXPopover'):
+                info['parent'] = row['parent']
+            allowed = CONTROL_ACTIONS[role] if info['enabled'] and info.get('empty', True) else ()
+            if row.get('background') is True:
+                allowed = tuple(a for a in allowed if a != 'hover' and info.get('native'))
+            info['actions'] = list(allowed)
+        result.append((identity, info))
+    return tuple(result)
+
+
+def indexed_control(task, args):
+    for i, (identity, row) in enumerate(task.controls, 1):
+        if args.get('control') == f'{task.key}:{i}' and args.get('action') in row.get('actions', CONTROL_ACTIONS[row['role']]):
+            return identity, row
+    return None
+
+
+def prepare_queue(task, args):
+    tail = args['then']
+    if not isinstance(tail, list) or not 1 <= len(tail) <= 3 or len(task.calls) + len(tail) + 1 > task.limit:
+        raise ValueError('length')
+    seen, queue = set(), []
+    for part in [{k: v for k, v in args.items() if k not in ('key', 'then')}, *tail]:
+        if not isinstance(part, dict):
+            raise ValueError('item')
+        action = part.get('action')
+        fields = {'action', 'target', 'control'}
+        if action in FIELD_ACTIONS:
+            fields.add('text')
+            if not plain_input(part.get('text')):
+                raise ValueError('input')
+        elif action != 'click':
+            raise ValueError('action')
+        if 'expect' in part:
+            fields.add('expect')
+            if not plain_input(part['expect']):
+                raise ValueError('expect')
+        match = indexed_control(task, part)
+        if set(part) != fields or not match:
+            raise ValueError('fields')
+        node, row = match
+        if (not node or node in seen or row.get('native') is not True or row['name'] != part['target']
+                or (action in FIELD_ACTIONS and normalized(part['text']) in normalized(row['name']))):
+            raise ValueError('identity')
+        seen.add(node)
+        queue.append((node, row, part))
+    return queue[1:]
+
+
 @dataclass
 class Job:
     uid: str
@@ -64,6 +159,10 @@ class Job:
     destination: str = ''
     presented: bool = False
     valid_points: bool = False
+    indexed: tuple | None = None
+    controls: tuple = ()
+    # Bind read receipts to the requested slice, never retain draft contents.
+    read_scope: tuple | None = None
     # Only a confirmed image-buffer commit may release a Qwen page continuation.
     awaiting_commit: dict | None = None
 
@@ -74,34 +173,79 @@ class Job:
 
 @dataclass
 class PageTask:
-    """A single, short-lived user goal. No model-proposed plan or queued actions."""
+    """One goal, one outstanding action and at most three snapshot-bound successors."""
     goal: str
+    limit: int = MAX_STEPS
     key: str | None = None
     calls: list = field(default_factory=list)
     history: list = field(default_factory=list)
     parent: str | None = None
     keys: set[str] = field(default_factory=set)
     last_target: str = ''
+    bound_app: str = ''
+    paused: bool = False
+    waiting_for_speech: bool = False
+    resume_requested: bool = False
+    controls: tuple = ()
+    refresh_streak: int = 0
+    background: bool = False
+    queue: list = field(default_factory=list)
+    expected_name: str | None = None
+    root_call: tuple | None = None
+    root_response: str | None = None
+    uncertain: set = field(default_factory=set)
+    active_node: str | None = None
+    # Kept only on this task. The short model-written goal can omit the user's text.
+    chat_request: str | None = field(default=None, repr=False)
+
+
+@dataclass
+class ResourceRun:
+    """One chain of observed effects. Never store proposed content or paths."""
+    deadline: float
+    calls: set[str] = field(default_factory=set)
+    last_job: str | None = None
+    key: str | None = None
+    parent: str | None = None
+
+    def available(self):
+        return len(self.calls) < MAX_STEPS and monotonic() < self.deadline
+
+    def accepts(self, key, response):
+        return (key == self.key and key is not None and self.available() and
+                (self.parent is None or self.parent != response))
 
 
 class Engine:
     def __init__(self):
-        self.holo, self.qwen, self.primary = HOLO[0], QWEN[0], 'holo'
+        self.grounding = Grounding.legacy()
         self.codec = self.pending = self.page_task = None
         self.count = 0
         self.last_voice_turn = None
+        self.user_in_control = False
         self.recent = deque(maxlen=256)
+        self.retired_keys = deque(maxlen=256)
+        self.version = 0
+        self.work = None
+        self.track_resources = False
 
     def reply(self, call, status, resume=True, details=None):
         if call and self.codec:
             return self.codec.result(*call, status=status, resume=resume, details=details)
         return []
 
+    def end_work(self):
+        if self.work and self.codec:
+            self.codec.need_continue = False
+        self.work = None
+
     def abandon(self, status='cancelled', notify=True):
+        self.end_work()
         job, self.pending = self.pending, None
         task, self.page_task = self.page_task, None
         out = [event('clear', id=job.uid)] if job else []
         if task:
+            self.retired_keys.extend(task.keys)
             if self.codec:
                 self.codec.need_continue = False
             out.append(event('page_end'))
@@ -134,11 +278,12 @@ class Engine:
             if self.last_voice_turn == self.codec.turn:
                 return out + [event('dismiss')] + self.reject(call)
             self.last_voice_turn = self.codec.turn
-        primary = self.holo if self.primary == 'holo' else self.qwen
         if compare:
-            action, models, labels = 'point', (self.holo, self.qwen), [target, target]
+            if not self.grounding.comparison:
+                return out + self.reject(call, 'protocol')
+            action, models, labels = 'point', self.grounding.comparison, [target, target]
         else:
-            models = (primary,) * len(labels)
+            models = (self.grounding.primary,) * len(labels)
         self.count += 1
         job = self.pending = Job(str(self.count), target, models, action, call, end)
         capture = event('capture', id=job.uid, target=target, action=action, destination=end,
@@ -152,14 +297,35 @@ class Engine:
             capture['step'] = step
         return out + [capture]
 
-    def step(self, call, args):
+    def step(self, call, args, *, queued=False):
         desktop = call[1] == 'desktop_step'
         enabled = self.codec.desktop if desktop else self.codec.page
+        if desktop and enabled and isinstance(args, dict):
+            supplied = args.get('key')
+            active = self.page_task
+            # A delayed request for a consumed snapshot must not tear down a
+            # newer decision or cancel an action already in flight.
+            if isinstance(supplied, str) and (supplied in self.retired_keys or
+                    (active and supplied != active.key and supplied in active.keys)):
+                return self.reply(call, 'stale', False)
         if not enabled or self.pending or not isinstance(args, dict):
             why = 'disabled' if not enabled else ('busy' if self.pending else 'not_object')
             return self.reject(call, 'step', why=why)
         action, key = args.get('action'), args.get('key')
         task = self.page_task
+        if task and task.paused:
+            if not desktop or args != {'action': 'resume', 'key': 'resume'} or not task.key:
+                return self.reply(call, 'paused', False)
+            # The model never supplies the local checkpoint key or a replacement action.
+            step = dict(index=len(task.calls) + 1, goal=task.goal, key=task.key)
+            task.key, task.parent, task.paused = None, self.codec.response_id, False
+            task.calls.append(call[0])
+            self.count += 1
+            self.pending = Job(str(self.count), task.bound_app, (), 'resume', call)
+            return [event('native', id=self.pending.uid, app=task.bound_app, action='resume',
+                          step=step, callID=call[0], responseID=self.codec.response_id)]
+        if action == 'resume':
+            return self.reply(call, 'not_paused', False)
         first = key == 'start'
         if first:
             if task or self.last_voice_turn == self.codec.turn:
@@ -171,26 +337,58 @@ class Engine:
             if len(goal) > 40 or SENSITIVE.search(normalized(goal)):
                 return self.reject(call, 'sensitive' if len(goal) <= 40 else 'bad_target',
                                    why='goal_text')
-            task = PageTask(goal)
-        # Actual speech starts revoke tasks in remote(); a Gemini model turn
-        # boundary without VAD does not necessarily mean the user spoke.
+            task = PageTask(goal, limit=DESKTOP_STEPS if desktop else MAX_STEPS)
+            if isinstance(self.codec, ChatCodec):
+                task.chat_request = self.codec.user['content']
+        # A Gemini model turn boundary alone is not a speech interruption.
         elif not task:
             return self.reject(call, 'step', why='no_task')
-        elif not isinstance(key, str) or key != task.key or (task.parent and task.parent == self.codec.response_id):
+        elif not isinstance(key, str) or key != task.key or (not queued and task.parent and task.parent == self.codec.response_id):
             return self.reject(call, 'step', why='key')
         elif action == 'finish' and set(args) == {'action', 'key'}:
+            self.retired_keys.extend(task.keys)
             self.page_task = None
             self.last_voice_turn = self.codec.turn
             return [event('page_end', completed=True)] + self.reply(call, 'finished', True)
         focus = desktop and action in FOCUS_ACTIONS
         native = focus or (desktop and action in NAV_ACTIONS)
         entry = desktop and action in FIELD_ACTIONS
-        # Follow-up mouse/field steps sometimes repeat the bound app name.
-        # The field is only meaningful on native steps (the bound app is fixed
-        # by step one), so drop a stray copy instead of failing the task.
-        if not native and 'app' in args:
+        # Strip only semantically redundant fields. A different app is never a hint.
+        if desktop and not first and not native and 'app' in args:
+            if not isinstance(args['app'], str) or args['app'].strip().casefold() != task.bound_app.casefold():
+                return self.reject(call, 'step', 'invalid_arguments', why='app_conflict')
             args = {k: v for k, v in args.items() if k != 'app'}
-        fields = {'action', 'key', 'app' if native else 'target'}
+        if first and focus and action != 'select_window' and isinstance(args.get('target'), str):
+            extra = args['target'].strip().casefold()
+            if isinstance(args.get('app'), str) and extra in ('', args['app'].strip().casefold()):
+                args = {k: v for k, v in args.items() if k != 'target'}
+        current = desktop and action == 'bind_current'
+        if current and not first:
+            return self.reject(call, 'step', 'invalid_arguments', why='current')
+        fields = {'action', 'key'}
+        if not current:
+            fields.add('app' if native else 'target')
+        indexed = None
+        node = None
+        if 'control' in args:
+            match = desktop and not first and indexed_control(task, args)
+            if not match:
+                return self.reply(call, 'stale', False)
+            node, row = match
+            indexed = row['x'], row['y']
+            fields.add('control')
+        if task.background and not focus and (not node or action not in ('click', *FIELD_ACTIONS)):
+            return self.reject(call, 'step', why='background')
+        if desktop and 'expect' in args and not first:
+            if not plain_input(args['expect']):
+                return self.reject(call, 'step', why='expect')
+            fields.add('expect')
+        if desktop and 'then' in args and not first and not queued:
+            try:
+                task.queue = prepare_queue(task, args)
+            except ValueError:
+                return self.reject(call, 'step', why='plan')
+            fields.add('then')
         if first:
             fields.add('goal')
         if action == 'drag':
@@ -200,8 +398,8 @@ class Engine:
         if action == 'select_window':
             fields.add('window')
         if ((desktop and first and not focus) or not (native or entry or action in GESTURES) or
-                set(args) != fields or len(task.calls) >= MAX_STEPS):
-            if len(task.calls) >= MAX_STEPS:
+                set(args) != fields or len(task.calls) >= task.limit):
+            if len(task.calls) >= task.limit:
                 why = 'steps'
             elif desktop and first and not focus:
                 why = 'first_native'
@@ -211,8 +409,9 @@ class Engine:
                 why = ('fields:' + ','.join(sorted(str(k) for k in args)) +
                        ';want:' + ','.join(sorted(fields)))
             return self.reject(call, 'step', 'invalid_arguments', why=why)
-        if native and (not isinstance(args['app'], str) or not re.fullmatch(r'[\w -]{1,64}', args['app'])
-                       or not args['app'].strip() or args['app'].strip() == '当前'):
+        if native and not current and (not isinstance(args['app'], str) or not re.fullmatch(r'[\w -]{1,64}', args['app'])
+                or not args['app'].strip() or (args['app'].strip() == '当前' and not (
+                    action in NAV_ACTIONS and task.bound_app == '当前'))):
             return self.reject(call, 'step', 'invalid_arguments', why='app')
         if entry or action == 'select_window':
             value = args['text' if entry else 'window']
@@ -222,19 +421,28 @@ class Engine:
                 return self.reject(call, 'bad_target', why='text_in_target')
         # Repeating an action can undo a selection. Scrolling is different:
         # the content under the same point can have changed.
-        if task.history and action not in ('scroll_up', 'scroll_down'):
+        target = args.get('target', args.get('app', ''))
+        if (node in task.uncertain or (isinstance(target, str) and
+                (task.bound_app, normalized(target.strip())) in task.uncertain)):
+            return self.reject(call, 'step', why='unverified_repeat')
+        if task.history and action not in ('scroll_up', 'scroll_down') and not (task.background and action == 'switch_app'):
             previous = task.history[-1]
             label = args['app' if native else 'target']
             if (action != 'select_window' and (action == previous['action'] or (focus and previous['action'] in FOCUS_ACTIONS))
                     and isinstance(label, str) and normalized(label.strip()) == normalized(task.last_target)):
                 return self.reject(call, 'step', why='repeat')
+        if not queued:
+            task.root_call, task.root_response = call, self.codec.response_id
+        task.active_node = node
+        task.expected_name = args.get('expect')
         self.last_voice_turn = self.codec.turn
-        task.key, task.parent = None, self.codec.response_id
+        task.key, task.parent = None, task.root_response
+        task.controls = ()
         task.calls.append(call[0])
         self.page_task = task
         step = {'index': len(task.calls), 'key': key, 'goal': task.goal}
         if native:
-            app = args['app'].strip()
+            app = '当前' if current else args['app'].strip()
             self.count += 1
             self.pending = Job(str(self.count), app, (), action, call)
             extra = {'window': args['window']} if action == 'select_window' else {}
@@ -242,8 +450,19 @@ class Engine:
                           callID=call[0], responseID=self.codec.response_id, **extra)]
         out = self.locate(args['target'], action, call=call, destination=args.get('destination'), step=step)
         # Only the local review gets the value, never the grounding prompt or recent actions.
-        if entry and len(out) == 1 and out[0]['type'] == 'capture':
-            out[0]['text'] = args['text']
+        if len(out) == 1 and out[0]['type'] == 'capture':
+            if isinstance(self.codec, ChatCodec):
+                out[0]['origin'] = 'chat'
+            if queued:
+                out[0]['batchRoot'] = task.root_call[0]
+                if task.root_response:
+                    out[0]['responseID'] = task.root_response
+                self.pending.call = task.root_call
+            if entry:
+                out[0]['text'] = args['text']
+            if 'control' in args:
+                out[0]['control'] = args['control']
+                self.pending.indexed = indexed
         return out
 
     def tool(self, info):
@@ -256,10 +475,54 @@ class Engine:
         if name not in TOOLS:
             return self.reject()
         call = uid, name
+        if self.user_in_control:
+            # A new model turn (or a fresh call ID) is not a local reauthorization.
+            return self.reply(call, 'user_in_control', False)
         if name == 'cancel_target':
             self.last_voice_turn = self.codec.turn
             self.codec.cancel_action()
             return self.abandon() + [event('dismiss')] + self.reply(call, 'cancelled', False)
+        if self.page_task and self.page_task.paused:
+            # A late tool request cannot resume a menu pause before new speech,
+            # or displace a paused task with a standalone app/point request.
+            if self.page_task.waiting_for_speech or name != 'desktop_step':
+                return self.reply(call, 'paused', False)
+        if self.pending and self.pending.action in studio.ACTIONS:
+            return self.reply(call, 'busy', False)
+        if name in studio.ACTIONS:
+            if not self.codec.desktop or self.pending or self.page_task:
+                return self.reply(call, 'rejected', False)
+            if not studio.valid(name, args):
+                return self.reject(call, 'bad_tool', 'invalid_arguments')
+            key = args.get('continuation')
+            if key is not None:
+                if not self.work or not self.work.accepts(key, self.codec.response_id):
+                    return self.reply(call, 'stale', False)
+            elif self.last_voice_turn == self.codec.turn:
+                return self.reply(call, 'rejected', False)
+            else:
+                self.end_work()
+                self.work = ResourceRun(monotonic() + 180)
+            self.last_voice_turn = self.codec.turn
+            if 'version' in args and args['version'] != self.version:
+                self.end_work()
+                return self.reply(call, 'stale', False, dict(version=self.version))
+            self.work.key = None
+            self.work.parent = self.codec.response_id
+            self.work.calls.add(uid)
+            self.count += 1
+            self.pending = Job(str(self.count), '', (), name, call)
+            if name == 'asset_status' and 'version' not in args:
+                self.pending.read_scope = ('latest',)
+            elif name in ('scene_list', 'text_read'):
+                self.pending.read_scope = (args['offset'], args.get('length'))
+            resource = event('resource', id=self.pending.uid, action=name, callID=uid,
+                             responseID=self.codec.response_id, data={k: v for k, v in args.items() if k != 'continuation'})
+            if self.track_resources and self.work.last_job is not None:
+                resource['previousJob'] = self.work.last_job
+            self.work.last_job = self.pending.uid
+            return [resource]
+        self.end_work()
         if name in ('page_step', 'desktop_step'):
             return self.step(call, args)
         if self.page_task:
@@ -287,10 +550,40 @@ class Engine:
             return self.reject(call, status='invalid_arguments')
         return self.locate(args['target'], action, call=call, destination=args.get('destination'))
 
-    def remote(self, data):
+    def interrupt(self, checkpoint, notify, *, manual=False):
+        task, job = self.page_task, self.pending
+        # Only the host knows whether dispatch already began. Provider input
+        # cannot supply this checkpoint, and a mismatched generation fails closed.
+        key = checkpoint.get('key') if isinstance(checkpoint, dict) else None
+        if (not self.codec.desktop or not task or not task.history or not isinstance(key, str)
+                or not re.fullmatch('[0-9a-f]{8}', key) or key in task.keys or key in self.retired_keys
+                or type(checkpoint.get('index')) is not int
+                or checkpoint.get('first') != task.calls[0] or checkpoint.get('index') != len(task.calls)
+                or len(task.calls) >= task.limit or (job and (not job.acts or job.awaiting_commit))):
+            return [event('interrupt')] + self.abandon(notify=notify)
+        self.retired_keys.extend(task.keys)
+        task.keys.add(key)
+        task.key, task.paused = key, True
+        task.controls = ()
+        task.queue.clear()
+        task.expected_name = task.active_node = None
+        task.resume_requested = False
+        task.waiting_for_speech = manual or (task.waiting_for_speech and not self.codec.speaking)
+        self.pending = None
+        self.codec.need_continue = False
+        out = [event('interrupt', paused=True)]
+        if job and notify:
+            out += self.reply(job.call, 'paused', False)
+        return out
+
+    def remote(self, data, checkpoint=None):
         out = []
         messages = self.codec.consume(data)
         tools = [m for m in messages if m['type'] == 'tool']
+        if isinstance(self.codec, ChatCodec) and self.page_task and not self.pending and self.codec.decision_done:
+            out += self.abandon(notify=False)
+        if self.work and not self.pending and not tools and self.codec.decision_done:
+            self.end_work()
         if len(tools) > 1:
             # Reject the entire batch, even when the model included a cancellation.
             self.last_voice_turn = self.codec.turn
@@ -309,18 +602,17 @@ class Engine:
             elif kind == 'buffer_ack':
                 if self.pending and self.pending.awaiting_commit and self.page_task:
                     ack = self.pending.awaiting_commit
-                    out += self.complete('posted', ack['observation'], ack['key'])
-            elif kind == 'interrupt':
-                out += [info] + self.abandon()
-            elif kind == 'turn_cancelled':
-                out += [event('interrupt')] + self.abandon(notify=False)
+                    out += self.complete(ack['status'], ack['observation'], ack['key'])
+            elif kind in ('interrupt', 'turn_cancelled'):
+                out += self.interrupt(checkpoint, notify=kind == 'interrupt')
             elif kind == 'revoked':
                 ids = info['ids']
                 if isinstance(ids, list):
                     for uid in ids:
                         if isinstance(uid, str) and 0 < len(uid) <= 256 and uid not in self.recent:
                             self.recent.append(uid)
-                    if ((self.pending and self.pending.call and self.pending.call[0] in ids) or
+                    if ((self.work and any(c in ids for c in self.work.calls)) or
+                            (self.pending and self.pending.call and self.pending.call[0] in ids) or
                             (self.page_task and any(c in ids for c in self.page_task.calls))):
                         out += self.abandon(notify=False)
             elif kind == 'hint' and info.get('code') == 'bad_tool':
@@ -333,14 +625,33 @@ class Engine:
                 out.append(info)
         return out
 
+    def local_point(self, e):
+        # A native hit must still make the same job/points round trip as vision.
+        job = self.pending
+        if (not self.page_task or not self.codec or not self.codec.desktop or job.presented
+                or len(job.models) != 1 or job.action not in ('type_text', 'search', 'click', 'hover')
+                or not job.call or job.call[1] != 'desktop_step' or e.get('callID') != self.page_task.calls[-1]
+                or e.get('action') != job.action or e.get('target') != job.target):
+            return []
+        x, y = e.get('x'), e.get('y')
+        if not all(type(n) is int and 0 <= n <= 1000 for n in (x, y)) or (x, y) == (0, 0):
+            return []
+        if job.indexed is not None and job.indexed != (x, y):
+            return []
+        job.presented = job.valid_points = True
+        return [event('points', id=job.uid, target=job.target, action=job.action, source='ax',
+                      click=job.action == 'click', executable=True,
+                      rows=[dict(model=job.models[0].model, x=x, y=y, ms=0)])]
+
     def answers(self, entries):
         job = self.pending
-        if job.presented:
+        if job.presented or job.indexed:
             return []
         job.presented = True
         drag = job.action == 'drag'
         rows = []
-        for slot, name in enumerate(job.models):
+        for slot, profile in enumerate(job.models):
+            name = profile.model
             # Two different drag targets can share a model, but never a slot.
             matches = [i for i in entries if isinstance(i, dict) and i.get('model') == name and
                        (not drag or (type(i.get('slot')) is int and i['slot'] == slot))]
@@ -354,7 +665,7 @@ class Engine:
                 row['code'] = item.get('code', 'unavailable')
             else:
                 try:
-                    row['x'], row['y'] = parse(item['body'], arrays=name in QWEN)
+                    row['x'], row['y'] = parse(item['body'], arrays=profile.format == 'pair')
                 except InvalidPoint as err:
                     row['code'] = str(err)
             rows.append(row)
@@ -376,32 +687,72 @@ class Engine:
         if job.awaiting_commit is not None:
             return []
         status = e.get('status')
-        if (status not in ALLOWED_STATUS or (not job.models and status == 'preview_only') or
+        if job.action in studio.ACTIONS:
+            self.pending = None
+            self.last_voice_turn = self.codec.turn
+            details = studio.evidence(job.action, self.version, e, job.read_scope)
+            if not details:
+                self.end_work()
+                if status == 'stale' and type(e.get('version')) is int and self.version <= e['version'] <= 10000:
+                    self.version = e['version']
+                if status == 'posted':
+                    status = 'unverified'
+                elif status not in ALLOWED_STATUS or status == 'preview_only':
+                    status = 'rejected'
+                return self.reply(job.call, status, False, dict(observation='unknown', version=self.version))
+            self.version = details['version']
+            if self.work and self.work.available() and details['observation'] != 'picker_requested':
+                self.work.key = uuid4().hex
+                details['next_key'] = self.work.key
+            else:
+                self.end_work()
+            return self.reply(job.call, status, True, details)
+        inspecting = job.action in ('resume', 'bind_current', 'bind_background')
+        rechecked = inspecting and status == 'rechecked'
+        refreshed = (status == 'not_executed' and e.get('observation') == 'refreshed'
+                     and job.acts and job.call and job.call[1] == 'desktop_step' and self.codec.desktop
+                     and self.page_task and self.page_task.bound_app and self.page_task.refresh_streak < 2)
+        if ((status not in ALLOWED_STATUS and not rechecked and not refreshed) or (inspecting and status == 'posted')
+                or (not job.models and status == 'preview_only') or
                 (status == 'posted' and job.models and not (job.acts and job.presented and job.valid_points))):
             status = 'rejected'
         out, observed = [], 'unknown'
-        if status == 'posted' and job.call:
+        if status in ('posted', 'rechecked', 'not_executed') and job.call:
             # Never let the tool result or continuation overtake its live frame.
             frame = e.get('frame')
+            chat = isinstance(self.codec, ChatCodec)
             if valid_frame(frame):
-                out = self.codec.media('frame', frame)
-            if out and job.action in GESTURES and e.get('observation') in ('changed', 'unchanged'):
+                if chat:
+                    self.codec.snapshot = frame if self.codec.vision else None
+                else:
+                    out = self.codec.media('frame', frame)
+            evidence = bool(out) or (chat and valid_frame(frame))
+            if evidence and job.action in GESTURES and e.get('observation') in ('changed', 'unchanged'):
                 observed = e['observation']
-            if out and self.page_task and self.codec.desktop:
-                if job.action in GESTURES and e.get('observation') == 'window_changed':
+            if evidence and self.page_task and self.codec.desktop:
+                job.controls = control_index(e.get('controls'))
+                if (status == 'posted' and (job.acts or job.action in NAV_ACTIONS) and
+                        e.get('observation') == 'uncertain' and self.page_task.refresh_streak < 2):
+                    observed = 'uncertain'
+                elif (job.action == 'bind_background' or (job.action == 'resume' and self.page_task.background)) and e.get('observation') == 'background':
+                    observed = 'background'
+                elif refreshed:
+                    observed = 'refreshed'
+                elif job.action in GESTURES and e.get('observation') == 'window_changed':
                     observed = 'window_changed'
-                elif job.action in FOCUS_ACTIONS and e.get('observation') == 'focused':
+                elif ((job.action in FOCUS_ACTIONS and job.action != 'bind_background') or
+                      (job.action == 'resume' and not self.page_task.background)) and e.get('observation') == 'focused':
                     observed = 'focused'
                 elif job.action in FIELD_ACTIONS and e.get('observation') == 'entered':
                     observed = 'entered'
                 elif job.action in NAV_ACTIONS and e.get('observation') == 'navigated':
                     observed = 'navigated'
-            if out and self.page_task and not self.codec.gemini:
+            if out and self.page_task and self.codec.features.frame_ack:
                 if self.codec.speaking or self.codec.await_new_speech or self.codec.voice_commit_pending:
                     return self.complete(status, 'unknown', None)
                 # In Qwen the append does not create a conversation item. Wait for
                 # the AV buffer ack; Swift times out and cancels if none arrives.
-                job.awaiting_commit = dict(observation=observed, key=e.get('nextKey'))
+                job.awaiting_commit = dict(status=status, observation=observed, key=e.get('nextKey'))
                 return out + [self.codec.commit_page_frame()]
         return out + self.complete(status, observed, e.get('nextKey'))
 
@@ -409,43 +760,142 @@ class Engine:
         job, self.pending = self.pending, None
         task, self.page_task = self.page_task, None
         out, details = [], {}
-        if status == 'posted' and (job.models or task) and job.call:
+        if status in ('posted', 'rechecked', 'not_executed') and (job.models or task) and job.call:
             details['observation'] = observation
         if task:
             self.last_voice_turn = self.codec.turn
-            expected = ('changed', 'window_changed', 'focused', 'entered', 'navigated')
-            if (details.get('observation') in expected and len(task.calls) < MAX_STEPS and
-                    isinstance(key, str) and re.fullmatch(r'[a-f0-9]{8}', key) and key not in task.keys):
+            expected = (('refreshed',) if status == 'not_executed' else
+                        ('changed', 'window_changed', 'focused', 'background', 'entered', 'navigated', 'uncertain'))
+            mismatch = status == 'posted' and task.expected_name and not any(
+                row.get('name') == task.expected_name for _, row in job.controls)
+            uncertain = observation == 'uncertain' or bool(mismatch)
+            if uncertain and task.refresh_streak >= 2:
+                key = None
+            if (details.get('observation') in expected and len(task.calls) < task.limit and
+                    isinstance(key, str) and re.fullmatch(r'[a-f0-9]{8}', key)
+                    and key not in task.keys and key not in self.retired_keys):
                 task.keys.add(key)
-                task.key, task.last_target = key, job.target
-                item = dict(action=job.action)
-                if job.action not in FIELD_ACTIONS:
-                    item['target'] = job.target[:72]
-                if job.destination:
-                    item['destination'] = job.destination[:72]
-                task.history.append(item)
+                task.key = key
+                if job.action in FOCUS_ACTIONS:
+                    task.bound_app = job.target
+                    task.background = job.action == 'bind_background'
+                if task.background:
+                    details['background'] = True
+                if status == 'not_executed':
+                    # Rotate the snapshot without recording a fictitious click or write.
+                    task.refresh_streak += 1
+                    details['replan'] = True
+                elif job.action != 'resume':
+                    task.refresh_streak = task.refresh_streak + 1 if uncertain else 0
+                    task.last_target = job.target
+                    item = dict(action=job.action)
+                    if uncertain:
+                        item['verified'] = False
+                        details.update(replan=True, reason='expectation_mismatch' if mismatch else 'effect_unknown')
+                        task.uncertain.add((task.bound_app, normalized(job.target)))
+                        if task.active_node:
+                            task.uncertain.add(task.active_node)
+                    if job.action not in FIELD_ACTIONS:
+                        item['target'] = job.target[:72]
+                    if job.destination:
+                        item['destination'] = job.destination[:72]
+                    task.history.append(item)
                 self.page_task = task
                 out.append(event('page_ready', id=job.uid))
                 details.update(next_key=key, goal=task.goal, steps_taken=len(task.calls), recent=task.history[-3:])
+                task.controls = job.controls
+                if task.controls:
+                    details['controls'] = [dict(ref=f'{key}:{i}', **row)
+                                           for i, (_, row) in enumerate(task.controls, 1)]
+                if task.queue and not details.get('replan'):
+                    node, original, part = task.queue[0]
+                    # Rebind only the original AX object. Ignore focus and table order.
+                    def stable(row):
+                        return {k: v for k, v in row.items() if k != 'focused'}
+                    slot = next((i for i, (uid, row) in enumerate(task.controls, 1)
+                                 if uid == node and stable(row) == stable(original)), None)
+                    if (slot and node not in task.uncertain and normalized(part['target']) != normalized(task.last_target)
+                            and (task.bound_app, normalized(part['target'])) not in task.uncertain):
+                        task.queue.pop(0)
+                        child = (uuid4().hex, 'desktop_step')
+                        self.recent.append(child[0])
+                        return out + self.step(child, dict(part, key=key, control=f'{key}:{slot}'), queued=True)
+                    details.update(replan=True, reason='plan_invalidated')
+                if task.queue:
+                    details['discarded'] = len(task.queue)
+                    task.queue.clear()
             else:
+                self.retired_keys.extend(task.keys)
                 out.append(event('page_end'))
-        return out + self.reply(job.call, status, status in ('posted', 'preview_only', 'unavailable'), details)
+        return out + self.reply(job.call, status, status in ('posted', 'rechecked', 'not_executed', 'preview_only', 'unavailable'), details)
 
     def handle(self, e: dict) -> list[dict]:
+        # Keep the host cancellation surface live from local success until
+        # the final decision. End only the chain that owned the previous job.
+        prior = self.work if self.track_resources else None
+        out = self._handle(e)
+        # A terminal HTTP turn cannot deliver another decision. In particular,
+        # do not keep a watch alive after rejecting an invalid continuation.
+        if not self.pending and any(m['type'] == 'chat_receipt' for m in out):
+            if self.work:
+                self.end_work()
+            if self.page_task and not self.page_task.paused:
+                out = self.abandon(notify=False) + out
+        if prior is not None and self.work is not prior and prior.last_job is not None:
+            out.insert(0, event('resource_end', id=prior.last_job))
+        return out
+
+    def _handle(self, e: dict) -> list[dict]:
         kind = e['type']
         if kind == 'configure':
-            if e['holo'] not in HOLO or e['qwen'] not in QWEN or e['primary'] not in ('holo', 'qwen'):
-                raise ValueError('bad_config')
-            self.primary, self.holo, self.qwen = e['primary'], e['holo'], e['qwen']
+            self.grounding = Grounding.read(e)
             return self.abandon()
         if kind == 'open':
-            self.codec = Codec(e['model'], page=e.get('page') is True, desktop=e.get('desktop') is True)
+            out = self.abandon(notify=False)
+            self.codec = None
+            scope = dict(page=e.get('page') is True, desktop=e.get('desktop') is True)
+            protocol = e.get('protocol')
+            self.codec = (ChatCodec(e['model'], vision=e.get('vision') is True, **scope) if protocol == 'chat-completions' else
+                          Codec(e['model'], protocol=protocol, **scope))
             self.last_voice_turn = None
+            self.track_resources = e.get('resourceTracking') is True
+            self.version = 0
+            self.user_in_control = False
             self.recent.clear()
-            return self.abandon(notify=False) + ([self.codec.setup()] if self.codec.gemini else [])
+            return out + self.codec.start()
         if kind == 'close':
             self.codec = None
+            self.user_in_control = False
             return self.abandon(notify=False)
+        if kind == 'takeover':
+            # Only a host envelope can revoke control. No checkpoint survives.
+            if not self.codec or self.user_in_control:
+                return []
+            self.user_in_control = True
+            self.codec.takeover()
+            return self.abandon(status='user_in_control')
+        if self.user_in_control and kind in ('probe', 'pause', 'request_resume'):
+            return []
+        if kind == 'request_resume':
+            # Gemini sessions can lack voice activity events. A deliberate menu
+            # click may send a fixed request, never a model-selected action or key.
+            task = self.page_task
+            if (not self.codec or not self.codec.desktop or not self.codec.features.typed_input or
+                    not self.codec.ready or self.codec.speaking or self.pending or not task or
+                    not task.paused or task.resume_requested or not task.key or task.key != e.get('checkpoint')):
+                return []
+            task.resume_requested = True
+            task.waiting_for_speech = False
+            if isinstance(self.codec, ChatCodec):
+                return self.tool(self.codec.resume_task(task.chat_request or task.goal))
+            return self.codec.text('继续刚才暂停的任务。请只用 desktop_step 的 resume 重新核对，不要重复已完成操作。')
+        if kind == 'pause':
+            # Only a local menu command can request this transition. Fence old
+            # audio/tool output but retain the task only on a matching checkpoint.
+            if not self.codec or not self.codec.desktop or not self.page_task:
+                return []
+            self.codec.cancel_action()
+            return self.interrupt(e.get('checkpoint'), notify=True, manual=True)
         if kind == 'cancel':
             if self.codec:
                 self.codec.cancel_action()
@@ -454,12 +904,21 @@ class Engine:
             return self.locate(e['target'], 'click' if e.get('click') is True else 'point', e.get('compare') is True)
         if self.codec:
             if kind == 'remote':
-                return self.remote(e['payload'])
+                return self.remote(e['payload'], e.get('checkpoint'))
             if kind in ('mic', 'frame'):
+                features = self.codec.features
+                if not (features.audio_input if kind == 'mic' else features.image_input):
+                    return []
                 return self.codec.media(kind, e['data'])
             if kind == 'text':
-                return self.abandon() + self.codec.text(target_text(e['text']))
+                if self.pending or self.page_task or not self.codec.features.typed_input:
+                    return [event('hint', code='notReady' if self.pending or self.page_task else 'voice_only')]
+                text = target_text(e['text'])
+                self.end_work()
+                return self.codec.text(text)
         if self.pending and e.get('id') == self.pending.uid:
+            if kind == 'local_point':
+                return self.local_point(e)
             if kind == 'answers' and self.pending.models:
                 return self.answers(e['entries'])
             if kind == 'finish':

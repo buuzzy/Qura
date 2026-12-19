@@ -8,6 +8,10 @@ struct Surface: Equatable {
     let number: CGWindowID
     let frame: CGRect
     let layer: Int
+
+    func sameWindow(as other: Surface) -> Bool {
+        pid == other.pid && number == other.number && layer == other.layer
+    }
 }
 
 struct Desktop {
@@ -47,6 +51,11 @@ struct Desktop {
             }
             return surface
         }
+    }
+    func uniqueSurface(pid: pid_t, on display: DisplayMap) throws -> Surface {
+        let candidates = stack.filter { $0.pid == pid && $0.layer == 0 && $0.frame.intersects(display.quartz) }
+        guard candidates.count == 1, let item = candidates.first else { throw Problem("windowChoice") }
+        return item
     }
     func foregroundSurface(on display: DisplayMap) throws -> Surface {
         guard let front, let surface = stack.first(where: { $0.layer == 0 && $0.pid == front }),
@@ -120,6 +129,8 @@ struct Desktop {
             lhs.label == rhs.label && lhs.role == rhs.role && CFEqual(lhs.element, rhs.element)
         }
     }
+    static let namedRoles: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton",
+                                          "AXLink", "AXDisclosureTriangle", "AXMenuButton"]
     static func control(at point: CGPoint, pid: pid_t, action: PointerAction) throws -> Control {
         guard AXIsProcessTrusted() else { throw Problem("ax") }
         var hit: AXUIElement?
@@ -135,8 +146,7 @@ struct Desktop {
             guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
             return value
         }
-        let controls: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton",
-                                     "AXLink", "AXDisclosureTriangle", "AXMenuButton"]
+        let controls = namedRoles
         let items: Set<String> = ["AXImage", "AXStaticText", "AXCell", "AXRow", "AXListItem", "AXIcon"]
         guard let role = attr("AXRole") as? String,
               attr("AXSubrole") as? String != "AXCloseButton" else { throw Problem("control") }

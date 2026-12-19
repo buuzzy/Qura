@@ -40,6 +40,18 @@ enum PointerAction: String, CaseIterable {
     }
 }
 
+/// Mark only events created by this driver. Never suppress all mouse input
+/// during a time window: the user may click immediately after our click.
+enum PointerOrigin {
+    private static let marker = Int64.random(in: 1...Int64.max)
+    static func mark(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: marker)
+    }
+    static func isOwn(_ event: CGEvent?) -> Bool {
+        event?.getIntegerValueField(.eventSourceUserData) == marker
+    }
+}
+
 /// All down/up pairs are allocated before the down is posted. A cancelled
 /// drag releases at the last emitted position, never at an unvisited end.
 @MainActor final class PointerDriver {
@@ -54,6 +66,7 @@ enum PointerAction: String, CaseIterable {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
                                   mouseButton: right ? .right : .left) else { throw Problem("blocked") }
         event.flags = []
+        PointerOrigin.mark(event)
         event.setIntegerValueField(.mouseEventClickState, value: count)
         return event
     }
@@ -76,6 +89,7 @@ enum PointerAction: String, CaseIterable {
             guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                       wheel1: distance, wheel2: 0, wheel3: 0) else { throw Problem("blocked") }
             wheel.flags = []; wheel.location = p
+            PointerOrigin.mark(wheel)
             try validate()
             wheel.post(tap: .cghidEventTap); didPost()
         } else if action == .hover {

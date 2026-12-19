@@ -42,14 +42,14 @@ import ApplicationServices
         guard fresh.app.processIdentifier == app.processIdentifier, CFEqual(fresh.window, window), fresh.title == title
         else { throw Problem("stale") }
     }
-    func raise(until deadline: TimeInterval, willPost: () -> Void) throws {
+    func raise(until deadline: TimeInterval, willPost: () throws -> Void) throws {
         try validate()
         guard let minimized = Access.read(window, "AXMinimized") as? Bool else { throw Problem("windowChoice") }
         func check() throws {
             try Task.checkCancellation()
             guard now() < deadline, entry.matches(app) else { throw Problem("stale") }
         }
-        try check(); willPost()
+        try check(); try willPost()
         if app.isHidden { _ = app.unhide() }
         try check()
         if minimized, AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse) != .success { throw Problem("focus") }

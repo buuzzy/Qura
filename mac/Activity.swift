@@ -13,15 +13,24 @@ struct ActivityEvent: Equatable {
         case navigated = "已核对浏览器文档变化", settling = "等待界面稳定"
         case changed = "落点附近有变化", otherChange = "窗口其他区域有变化"
         case unchanged = "落点附近无明显变化", unknown = "结果待核对"
+        case refreshed = "这一步未执行，已重新观察窗口"
         case waiting = "等待下一步决策", preview = "仅预览，未操作"
         case rejected = "请求被拒绝", unavailable = "操作不可用", stale = "目标已失效"
         case timeout = "等待超时", partial = "已发出操作，未能复核"
         case cancelled = "已取消后续操作", interrupted = "语音打断，已停止后续操作"
+        case paused = "任务已暂停", resumed = "已重新核对，继续任务"
+        case takenOver = "你已接管，本次会话不再操作"
+        case focusLost = "原窗口已变化，本次会话不再操作"
         case revoked = "请求已撤销", ended = "任务已结束，请核对结果", stopped = "连续操作已停止"
         case limit = "已达操作上限", missing = "未取得有效落点"
+        case edited = "本机工作区版本已更新", exported = "已核对导出文件", background = "已核对主屏背景"
+        case inspected = "已读取作品状态", presented = "已请求预览", sharing = "已请求分享选项，未代发"
 
         static func observation(_ value: String) -> Self {
             switch value {
+            case "refreshed": return .refreshed
+            case "background": return .checking
+            case "uncertain": return .unknown
             case "focused": return .focused
             case "entered": return .entered
             case "navigated": return .navigated
@@ -34,7 +43,7 @@ struct ActivityEvent: Equatable {
         var caution: Bool {
             switch self {
             case .review, .unchanged, .unknown, .rejected, .unavailable, .stale, .timeout,
-                 .partial, .cancelled, .interrupted, .revoked, .stopped, .limit, .missing: return true
+                 .partial, .cancelled, .interrupted, .takenOver, .focusLost, .paused, .revoked, .stopped, .limit, .missing: return true
             default: return false
             }
         }
@@ -161,9 +170,9 @@ struct ActivityLog {
         log = ActivityLog(mode: mode); renderedCount = 0
         rows.subviews.forEach { $0.removeFromSuperview() }
     }
-    func select(_ next: ActivityLog.Mode) {
+    func select(_ next: ActivityLog.Mode, showEmpty: Bool = true) {
         log.select(next); UserDefaults.standard.set(next.rawValue, forKey: Self.preference)
-        requested = next != .hidden
+        requested = next != .hidden && (showEmpty || !log.entries.isEmpty)
         if requested { render() } else { panel.orderOut(nil) }
     }
     func toggle() { select(requested && mode == .expanded ? .compact : .expanded) }

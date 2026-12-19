@@ -84,10 +84,34 @@ enum FrontAction: String, CaseIterable {
         self.app = app; self.root = root; self.window = window
         try validate()
     }
-    func validate() throws {
-        guard AXIsProcessTrusted(), !app.isTerminated, app.isActive,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let focused = Access.element(root, "AXFocusedWindow"), CFEqual(focused, window),
+    init(background entry: AppScope.Entry) throws {
+        guard AXIsProcessTrusted() else { throw Problem("ax") }
+        let apps = NSWorkspace.shared.runningApplications.filter { entry.matches($0) && $0.activationPolicy == .regular }
+        guard apps.count == 1, let app = apps.first else { throw Problem("windowChoice") }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.12)
+        guard let windows = Access.read(root, "AXWindows") as? [AXUIElement], windows.count <= 12 else {
+            throw Problem("windowChoice")
+        }
+        var standard: [AXUIElement] = []
+        for item in windows {
+            AXUIElementSetMessagingTimeout(item, 0.08)
+            guard let role = Access.read(item, "AXSubrole") as? String else { throw Problem("windowChoice") }
+            if role == "AXStandardWindow" { standard.append(item) }
+        }
+        guard standard.count == 1, let window = standard.first,
+              Access.read(window, "AXMinimized") as? Bool != true else { throw Problem("windowChoice") }
+        self.app = app; self.root = root; self.window = window
+        try validate(background: true)
+    }
+    func validate(background: Bool = false) throws {
+        if !background {
+            guard app.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let focused = Access.element(root, "AXFocusedWindow"), CFEqual(focused, window) else { throw Problem("stale") }
+        }
+        guard AXIsProcessTrusted(), !app.isTerminated,
+              Access.read(window, "AXSubrole") as? String == "AXStandardWindow",
+              Access.read(window, "AXMinimized") as? Bool != true,
               Access.read(window, "AXModal") as? Bool != true,
               (Access.read(window, "AXSheets") as? [AXUIElement] ?? []).isEmpty else { throw Problem("stale") }
     }
@@ -153,7 +177,7 @@ enum FrontAction: String, CaseIterable {
         }
         throw Problem("menuItem")
     }
-    func perform(deadline: TimeInterval) async throws {
+    func perform(deadline: TimeInterval, willPress: () throws -> Void) async throws {
         try focus.validate()
         let button = try target()
         await Task.yield()
@@ -173,6 +197,7 @@ enum FrontAction: String, CaseIterable {
               NSEvent.pressedMouseButtons == 0,
               NSEvent.modifierFlags.intersection([.option, .command, .shift, .control]).isEmpty,
               now() < deadline else { throw Problem("stale") }
+        try willPress()
         guard AXUIElementPerformAction(button, "AXPress" as CFString) == .success else { throw Problem("menuItem") }
     }
 }

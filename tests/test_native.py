@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core import studio
 from core.engine import Engine
 from core.realtime import GEMINI, OMNI, APP_ACTIONS
 
@@ -34,6 +35,454 @@ class DesktopTests(unittest.TestCase):
         result, = self.e.handle(dict(type='answers', id=job['id'], entries=[entry]))
         self.assertTrue(result['executable'])
 
+    def test_revision_contracts_for_both_wires(self):
+        for gemini in (True, False):
+            schemas = {t['name']: t['parameters'] for t in studio.declarations(gemini)}
+            self.assertEqual(len(schemas), 15)
+            for name, schema in schemas.items():
+                self.assertEqual('version' in schema.get('required', []), name != 'asset_status')
+                self.assertTrue(set(schema.get('required', [])).issubset(schema['properties']))
+                self.assertEqual(studio.valid(name, {}), name == 'asset_status')
+        self.assertFalse(studio.valid('asset_status', {'version': None}))
+        self.assertFalse(studio.valid('asset_status', {'path': '/tmp'}))
+
+    def test_listing_sanitizes_then_updates_without_geometry(self):
+        query, = self.step(name='scene_list', version=0, offset=1)
+        row = dict(id='note', kind='label', bounds=[9, 8, 9, 8], color='#112233', rotation=-2, width=14,
+                   label='private', path='private', points=[9, 8])
+        page = dict(offset=1, total=2, objects=[row], path='private')
+        out = self.feedback(query, obs='listed', version=0, page=page)
+        result = out[-1]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertNotIn('private', str(result))
+        self.assertNotIn('points', result['page']['objects'][0])
+        update = dict(id='note', kind='update', color='#445566')
+        edit, = self.step('b', name='scene_patch', version=0, shapes=[update], continuation=result['next_key'])
+        self.assertEqual(edit['data']['shapes'], [update])
+        self.feedback(edit, obs='edited', version=1)
+        self.assertEqual(self.e.version, 1)
+
+    def test_object_receipt_must_be_complete_and_unambiguous(self):
+        row = dict(id='box', kind='rect', bounds=[0, 0, 10, 12], color='#112233', rotation=0, width=3)
+        page = dict(offset=0, total=1, objects=[row])
+        for bad in [dict(page, offset=True), dict(page, total=2), dict(page, total=2, objects=[row, row]),
+                    dict(page, total=257), dict(page, objects=[dict(row, kind='update')]),
+                    dict(page, objects=[dict(row, bounds=[0, 0, True, 9])]), dict(page, objects=[dict(row, id='!')])]:
+            self.assertIsNone(studio.scene_page(bad, (0, None)))
+        self.assertIsNone(studio.scene_page(page, (1, None)))
+        self.assertIsNone(studio.snapshot(dict(assets=[], exports={}, undo=False, redo=False, textLength=4)))
+
+    def test_latest_read_never_rolls_back_or_skips_snapshot_validation(self):
+        state = dict(assets=['scene'], sceneCount=4, exports={}, undo=True, redo=False)
+        packet = dict(status='posted', observation='inspected', version=4, state=state)
+        self.assertIsNone(studio.evidence('asset_status', 3, packet))
+        self.assertIsNone(studio.evidence('asset_status', 5, packet, ('latest',)))
+        self.assertIsNone(studio.evidence('asset_status', 3, dict(packet, state={}), ('latest',)))
+        self.assertEqual(studio.evidence('asset_status', 3, packet, ('latest',))['version'], 4)
+
+    def test_read_excerpt_rejects_wrong_or_extra_scope(self):
+        fragment = dict(offset=1, length=2, text='\U00020000\n')
+        packet = dict(status='posted', observation='excerpt', version=2, excerpt=fragment)
+        self.assertEqual(studio.evidence('text_read', 2, packet, (1, 2))['excerpt'], fragment)
+        for invalid in [dict(fragment, offset=True), dict(fragment, offset=2), dict(fragment, length=1),
+                        dict(fragment, text='abc'), dict(fragment, text='a\x00')]:
+            self.assertIsNone(studio.evidence('text_read', 2, dict(packet, excerpt=invalid), (1, 2)))
+        self.assertIsNone(studio.evidence('text_read', 3, packet, (1, 2)))
+        self.assertIsNone(studio.evidence('text_read', 2, packet))
+
+    def test_cancelled_read_never_releases_body(self):
+        job, = self.step(name='text_read', version=0, offset=0, length=6)
+        self.e.handle(dict(type='cancel'))
+        self.assertEqual(self.feedback(job, obs='excerpt', version=0, excerpt=dict(offset=0, length=6, text='secret')), [])
+        self.assertIsNone(self.e.work)
+
+    def test_patch_and_range_validation(self):
+        for bad in [{}, {'points': []}, {'color': 'red'}, {'width': True}, {'label': ''}, {'path': 'value'}]:
+            self.assertFalse(studio.valid_shape(dict(bad, kind='update', id='x')))
+        self.assertTrue(studio.valid_shape(dict(kind='update', id='x', rotation=45)))
+        for offset, length in [(True, 1), (-1, 8), (0, 1201), (5999, 2), (0, 0)]:
+            self.assertFalse(studio.valid('text_read', dict(version=0, offset=offset, length=length)))
+        for original, replacement in [('a', 'a'), ('', 'b'), ('a', '\x00'), ('a', None)]:
+            self.assertFalse(studio.valid('text_patch', dict(version=0, original=original, replacement=replacement)))
+        self.assertTrue(studio.valid('text_patch', dict(version=2, original='甲\n乙', replacement='')))
+
+    def test_current_window_and_one_step_controls(self):
+        job, = self.step(action='bind_current', key='start', goal='操作前台窗口')
+        self.assertEqual((job['type'], job['app']), ('native', '当前'))
+        out = self.feedback(job, status='rechecked', controls=[dict(role='AXButton', x=300, y=200, label='private', value='secret'),
+                                           dict(role='AXButton', x=450, y=500)])
+        result = out[-1]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertEqual(result['controls'], [dict(role='AXButton', x=300, y=200, ref='0123abcd:1'),
+                                              dict(role='AXButton', x=450, y=500, ref='0123abcd:2')])
+        args = dict(action='click', key='0123abcd', target='刷新', control='0123abcd:2')
+        for i, bad in enumerate(['0123abcd:3', '0123abcd:02', 'aaaabbbb:2', True, {}, None]):
+            self.assertIn('stale', str(self.step('bad' + str(i), **dict(args, control=bad))))
+            self.assertIsNone(self.e.pending)
+        self.assertIn('stale', str(self.step('wrong', **dict(args, action='search', text='样本'))))
+        capture, = self.step('b', **args)
+        self.assertEqual(capture['control'], '0123abcd:2')
+        self.assertFalse(self.e.page_task.controls)
+        self.assertEqual(self.e.handle(dict(type='answers', id=capture['id'], entries=[])), [])
+        self.assertEqual(self.e.handle(dict(type='local_point', id=capture['id'], callID='b', target='刷新',
+                                            action='click', x=300, y=200)), [])
+        result, = self.e.handle(dict(type='local_point', id=capture['id'], callID='b', target='刷新',
+                                     action='click', x=450, y=500))
+        self.assertEqual(result['source'], 'ax')
+        self.feedback(capture, key='abcd1234', obs='changed', controls=[dict(role='AXButton', x=5, y=6)])
+        self.assertIn('stale', str(self.step('c', **dict(args, key='abcd1234'))))
+        self.assertIsNone(self.e.pending)
+
+    def test_moved_target_replans_with_fresh_control_and_no_phantom_click(self):
+        first, = self.step(action='bind_current', key='start', goal='展开详情')
+        row = dict(role='AXButton', x=50, y=60)
+        self.feedback(first, status='rechecked', controls=[row])
+        click, = self.step('b', action='click', target='详情', key='0123abcd', control='0123abcd:1')
+        out = self.feedback(click, 'abcd0002', 'refreshed', status='not_executed', controls=[dict(row, x=300)])
+        self.assertEqual(out[1], dict(type='page_ready', id=click['id']))
+        result = out[-1]['payload']['toolResponse']['functionResponses'][0]['response']
+        self.assertEqual((result['status'], result['observation'], result['replan']), ('not_executed', 'refreshed', True))
+        self.assertEqual([item['action'] for item in result['recent']], ['bind_current'])
+        self.assertEqual(result['controls'], [dict(row, x=300, ref='abcd0002:1')])
+        self.assertEqual(self.feedback(click), [])
+        self.assertIn('stale', str(self.step('old', action='click', target='详情', key='abcd0002', control='0123abcd:1')))
+        retry, = self.step('c', action='click', target='详情', key='abcd0002', control='abcd0002:1')
+        local = dict(type='local_point', id=retry['id'], callID='c', action='click', target='详情', x=50, y=60)
+        self.assertEqual(self.e.handle(local), [])
+        self.assertTrue(self.e.handle(dict(local, x=300))[0]['executable'])
+        self.feedback(retry, 'abcd0003', 'changed')
+        self.assertEqual(self.e.page_task.refresh_streak, 0)
+        self.assertEqual([h['action'] for h in self.e.page_task.history], ['bind_current', 'click'])
+
+    def test_refresh_needs_fresh_frame_key_and_unposted_receipt(self):
+        for change in [dict(frame='broken'), dict(nextKey='0123abcd'), dict(status='posted'),
+                       dict(status='stale'), dict(observation='changed'), dict(observation='entered')]:
+            with self.subTest(change=change):
+                self.setUp()
+                first, = self.step()
+                self.feedback(first)
+                click, = self.step('b', key='0123abcd', action='click', target='详情')
+                self.points(click)
+                event = dict(type='finish', id=click['id'], frame=self.jpeg, status='not_executed',
+                             observation='refreshed', nextKey='abcd0002')
+                out = self.e.handle(dict(event, **change))
+                self.assertNotIn('next_key', str(out))
+                self.assertIsNone(self.e.page_task)
+
+    def test_refresh_after_missing_target_replaces_history_only_on_progress(self):
+        first, = self.step()
+        self.feedback(first)
+        action, = self.step('b', key='0123abcd', action='click', target='详情')
+        missing = dict(choices=[dict(finish_reason='stop', message=dict(content='{"x":0,"y":0}'))])
+        answer = dict(model=action['requests'][0]['model'], body=missing)
+        points, = self.e.handle(dict(type='answers', id=action['id'], entries=[answer]))
+        self.assertFalse(points['executable'])
+        self.assertEqual(points['rows'][0]['code'], 'not_found')
+        self.feedback(action, 'abcd0002', 'refreshed', status='not_executed')
+        other, = self.step('c', key='abcd0002', action='scroll_down', target='列表')
+        self.points(other)
+        self.feedback(other, 'abcd0003', 'changed')
+        self.assertEqual([i['action'] for i in self.e.page_task.history], ['open_app', 'scroll_down'])
+
+    def test_consumed_key_cannot_abort_replanned_job(self):
+        first, = self.step()
+        self.feedback(first)
+        missing, = self.step('b', key='0123abcd', action='click', target='详情')
+        self.feedback(missing, 'abcd0002', 'refreshed', status='not_executed')
+        for i in (1, 2):
+            late = self.step('late' + str(i), key='0123abcd', action='click', target='详情')
+            self.assertIn('stale', str(late))
+            self.assertNotIn('page_end', str(late))
+            if i == 1:
+                next_job, = self.step('c', key='abcd0002', action='scroll_down', target='列表')
+        self.assertEqual(self.e.pending.uid, next_job['id'])
+        self.points(next_job)
+        self.assertIn('next_key', str(self.feedback(next_job, 'abcd0003', 'changed')))
+
+    def test_refresh_streak_is_bounded(self):
+        first, = self.step()
+        self.feedback(first)
+        key = '0123abcd'
+        for i in range(3):
+            click, = self.step('move' + str(i), key=key, action='click', target='详情')
+            key = f'{i + 1:08x}'
+            out = self.feedback(click, key, 'refreshed', status='not_executed')
+            self.assertEqual('next_key' in str(out), i < 2)
+        self.assertIsNone(self.e.page_task)
+
+    def test_refresh_never_substitutes_for_initial_binding(self):
+        first, = self.step()
+        out = self.feedback(first, obs='refreshed', status='not_executed')
+        self.assertNotIn('next_key', str(out))
+        self.assertIsNone(self.e.page_task)
+
+    def test_cancelled_refresh_cannot_recreate_task(self):
+        first, = self.step()
+        self.feedback(first)
+        pending, = self.step('b', key='0123abcd', action='search', target='搜索框', text='样本')
+        self.e.handle(dict(type='takeover'))
+        self.assertEqual(self.feedback(pending, 'abcd0002', 'refreshed', status='not_executed'), [])
+        self.assertIsNone(self.e.page_task)
+
+    def test_current_window_pause_drops_old_table(self):
+        first, = self.step(action='bind_current', key='start', goal='核对当前窗口')
+        row = dict(role='AXButton', x=55, y=201)
+        self.feedback(first, status='rechecked', controls=[row])
+        self.assertTrue(self.e.page_task.controls)
+        self.pause()
+        self.assertFalse(self.e.page_task.controls)
+        review, = self.step('resume', action='resume', key='resume')
+        self.assertEqual(review['app'], '当前')
+        self.feedback(review, '5678abcd', status='rechecked', controls=[row])
+        stale = self.step('old', action='click', target='列表', key='5678abcd', control='0123abcd:1')
+        self.assertIn('stale', str(stale))
+        self.assertIsNone(self.e.pending)
+        current, = self.step('live', action='click', target='列表', key='5678abcd', control='5678abcd:1')
+        self.assertEqual(current['type'], 'capture')
+
+    def test_bind_current_needs_read_only_receipt(self):
+        job, = self.step(action='bind_current', key='start', goal='核对当前窗口')
+        out = self.feedback(job, status='posted', controls=[dict(role='AXButton', x=50, y=50)])
+        self.assertNotIn('next_key', str(out))
+        self.assertIsNone(self.e.page_task)
+
+    def test_control_index_malformed_or_unverified(self):
+        row = dict(role='AXButton', x=5, y=1)
+        for rows in (None, [row] * 25, [row, None], [dict(row, role=[])], [dict(row, x=True)],
+                     [dict(row, y=1.0)], [dict(row, x=1001)], [dict(row, role='AXSecureTextField')]):
+            self.setUp()
+            job, = self.step()
+            self.assertNotIn('controls', str(self.feedback(job, controls=rows)))
+            self.assertFalse(self.e.page_task.controls)
+        self.setUp()
+        job, = self.step()
+        self.assertNotIn('controls', str(self.feedback(job, controls=[row], frame='bad')))
+        self.assertIsNone(self.e.page_task)
+
+    def test_current_window_not_a_switch_or_app_override(self):
+        for extra in (dict(app='Other'), dict(target='Other'), dict(window='Other'), dict(control='12345678:1')):
+            self.setUp()
+            out = self.step(action='bind_current', key='start', goal='操作前台窗口', **extra)
+            self.assertFalse(any(p['type'] == 'native' for p in out))
+        self.setUp()
+        self.feedback(self.step()[0])
+        self.assertFalse(any(p['type'] == 'native' for p in self.step('b', action='bind_current', key='0123abcd')))
+
+    def test_new_instruction_after_cancel_uses_fresh_identity(self):
+        def speak():
+            for t in ('ACTIVITY_START', 'ACTIVITY_END'):
+                self.e.remote(dict(voiceActivity=dict(type=t)))
+        speak()
+        first, = self.step(name='text_replace', version=0, text='春天的花园')
+        self.e.handle(dict(type='cancel'))
+        self.assertIsNone(self.e.pending)
+        self.assertFalse(any(p['type'] == 'resource' for p in self.step('late', name='text_replace', version=0, text='旧提议')))
+        speak()
+        other, = self.step('next', name='text_replace', version=0, text='夏天的海边')
+        self.assertEqual(other['data']['text'], '夏天的海边')
+        self.assertNotEqual(other['id'], first['id'])
+        self.assertEqual(self.feedback(first, obs='edited', version=1), [])
+        self.assertEqual(self.e.pending.uid, other['id'])
+
+    def test_application_independent_input_contract(self):
+        for app in ('TextEdit', 'Untested Editor', 'Studio 27'):
+            self.setUp()
+            first, = self.step(**dict(self.start, app=app, goal='在正文输入指定文字'))
+            self.feedback(first)
+            body = '春天的花园'
+            job, = self.step('b', action='type_text', target='正文', key='0123abcd', text=body)
+            self.assertEqual((job['type'], job['text']), ('capture', body))
+            self.assertNotIn(body, str(self.e.pending))
+            self.assertNotIn(body, str(job['requests']))
+            self.points(job)
+            result = self.feedback(job, key='1234abcd', obs='entered')
+            self.assertIn('entered', str(result))
+            self.assertNotIn(body, str(result))
+            self.assertIsNone(self.e.pending)
+            self.assertFalse(self.feedback(job, obs='entered'))
+
+    def test_field_no_other_app_no_submit_no_multiline(self):
+        args = dict(action='type_text', key='0123abcd', target='标题', text='春天的花园')
+        for extra in [dict(app='Safari'), dict(submit=True), dict(window='其他'), dict(document='append'),
+                      dict(text='两行\n正文'), dict(text='验证码'), dict(text='a'*121), dict(text=''), dict(text=3)]:
+            self.setUp()
+            self.feedback(self.step()[0])
+            self.assertFalse(any(p['type'] in ('native', 'capture') for p in self.step('b', **dict(args, **extra))))
+            self.assertIsNone(self.e.pending)
+        for flags in ({}, {'page': True}):
+            self.e.handle(dict(type='open', model=GEMINI[0], **flags))
+            self.e.remote({'setupComplete': {}})
+            self.assertFalse(any(p['type'] == 'resource' for p in self.step(name='text_replace', version=0, text='草稿')))
+
+    def test_field_cancellation_and_missing_readback(self):
+        for reason in ('cancel', 'interrupt', 'revoked', 'close', 'unknown', 'missing_frame', 'rejected'):
+            self.setUp()
+            self.feedback(self.step()[0])
+            job, = self.step('b', action='type_text', key='0123abcd', target='标题', text='春天的花园')
+            self.points(job)
+            if reason in ('close', 'cancel'):
+                self.e.handle(dict(type=reason))
+            elif reason == 'interrupt':
+                self.e.remote(dict(voiceActivity=dict(type='ACTIVITY_START')))
+            elif reason == 'revoked':
+                self.e.remote(dict(toolCallCancellation=dict(ids=['b'])))
+            result = self.feedback(job, obs='unknown' if reason == 'unknown' else 'entered',
+                                   frame='bad' if reason == 'missing_frame' else self.jpeg,
+                                   status='rejected' if reason == 'rejected' else 'posted')
+            self.assertNotIn('entered', str(result))
+            self.assertNotIn('next_key', str(result))
+            self.assertIsNone(self.e.pending)
+
+    def test_late_receipt_cannot_finish_another_proposal(self):
+        first, = self.step(name='text_replace', version=0, text='春天的花园')
+        self.e.handle(dict(type='close'))
+        self.e.handle(dict(type='open', model=GEMINI[0], desktop=True))
+        self.e.remote({'setupComplete': {}})
+        second, = self.step('b', name='text_replace', version=0, text='夏天的海边')
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertEqual(self.feedback(first, obs='edited', version=1), [])
+        self.assertEqual(self.e.pending.uid, second['id'])
+        self.assertIn('edited', str(self.feedback(second, obs='edited', version=1)))
+        self.assertEqual(self.feedback(second, obs='edited', version=1), [])
+
+    def test_no_false_success_on_unverified_result(self):
+        for status in ('timeout', 'stale', 'posted', 'unavailable', 'cancelled', 'finished'):
+            with self.subTest(status=status):
+                self.setUp()
+                job, = self.step(name='asset_export', version=0, asset='scene')
+                out = self.feedback(job, status=status, obs='file_verified', version=0)
+                self.assertNotIn('file_verified', str(out))
+                self.assertNotIn('next_key', str(out))
+                self.assertIsNone(self.e.pending)
+                self.assertNotIn('native', str(self.step('fallback', name='app_action', app='TextEdit', action='open_app')))
+
+    def test_resource_does_not_displace_active_task(self):
+        job, = self.step()
+        request = dict(name='text_replace', version=0, text='春天的花园')
+        self.assertFalse(any(p['type'] == 'resource' for p in self.step('other', **request)))
+        self.assertEqual(self.e.pending.uid, job['id'])
+        self.feedback(job)
+        self.assertFalse(any(p['type'] == 'resource' for p in self.step('later', **request)))
+        self.assertIsNotNone(self.e.page_task)
+        self.assertIsNone(self.e.pending)
+
+    def test_historical_resource_revocation_does_not_cancel_desktop(self):
+        first, = self.step(name='text_replace', version=0, text='测试')
+        self.feedback(first, obs='edited', version=1)
+        self.e.remote(dict(serverContent=dict(turnComplete=True)))
+        job, = self.step('desktop')
+        self.assertEqual(job['type'], 'native')
+        self.e.remote(dict(toolCallCancellation=dict(ids=['a'])))
+        self.assertEqual(self.e.pending.uid, job['id'])
+        self.assertIsNotNone(self.e.page_task)
+
+    def test_resource_key_consumed_once_and_cancelled_as_a_unit(self):
+        first, = self.step(name='text_replace', version=0, text='第一版')
+        self.feedback(first, obs='edited', version=1)
+        key = self.e.work.key
+        request = dict(name='asset_status', version=1, continuation=key)
+        query, = self.step('status', **request)
+        self.assertNotIn('continuation', query['data'])
+        state = dict(assets=['text'], undo=True, redo=False, exports={}, path='private')
+        out = self.feedback(query, obs='inspected', version=1, state=state)
+        self.assertIn('inspected', str(out))
+        self.assertNotIn('private', str(out))
+        next_key = self.e.work.key
+        self.assertNotEqual(key, next_key)
+        self.assertIn('stale', str(self.step('replay', **request)))
+        self.assertEqual(self.e.work.key, next_key)
+        self.e.remote(dict(toolCallCancellation=dict(ids=['a'])))
+        self.assertIsNone(self.e.work)
+        self.assertIn('stale', str(self.step('expired', **dict(request, continuation=next_key))))
+        self.assertIsNone(self.e.pending)
+
+    def tracked_work(self):
+        self.e.handle(dict(type='open', protocol='bidi', model='test/model', desktop=True, resourceTracking=True))
+        self.e.handle(dict(type='remote', payload={'setupComplete': {}}))
+        job, = self.step(name='text_replace', version=0, text='第一版')
+        self.feedback(job, obs='edited', version=1)
+        return job
+
+    def test_live_decision_requires_final_output_not_an_empty_turn(self):
+        job = self.tracked_work()
+        def content(**fields):
+            return self.e.handle(dict(type='remote', payload=dict(serverContent=fields)))
+        self.assertEqual(content(turnComplete=True), [])
+        self.assertTrue(self.e.work.key)
+        caption, = content(turnComplete=True, interactionStatus='IN_PROGRESS', modelTurn=dict(parts=[dict(text='正在处理')]))
+        self.assertEqual(caption['type'], 'caption')
+        self.assertEqual(content(turnComplete=True), [dict(type='resource_end', id=job['id'])])
+        self.assertIsNone(self.e.work)
+        self.assertEqual(content(turnComplete=True), [])
+
+    def test_resource_tracking_does_not_leak_to_model_and_resets_on_open(self):
+        first = self.tracked_work()
+        second, = self.step('b', name='text_patch', original='第一', replacement='第二', version=1, continuation=self.e.work.key)
+        self.assertEqual(second['previousJob'], first['id'])
+        result = self.feedback(second, obs='edited', version=2)
+        self.assertNotIn('previousJob', str(result))
+        self.assertNotIn('resourceTracking', str(result))
+        end, setup = self.e.handle(dict(type='open', protocol='bidi', model='other', desktop=True))
+        self.assertEqual(end, dict(type='resource_end', id=second['id']))
+        self.assertFalse(self.e.track_resources)
+        self.assertEqual(self.e.version, 0)
+        self.assertNotIn('resourceTracking', str(setup))
+
+    def test_cancel_while_deciding_disarms_continuation(self):
+        job = self.tracked_work()
+        key = self.e.work.key
+        self.assertEqual(self.e.handle(dict(type='cancel')), [dict(type='resource_end', id=job['id'])])
+        self.assertIsNone(self.e.work)
+        self.assertFalse(any(m['type'] == 'resource' for m in self.step('b', name='asset_undo', version=1, continuation=key)))
+        self.assertEqual(self.e.version, 1)
+
+    def test_tracked_chain_revocation_ends_current_job_not_parent(self):
+        first = self.tracked_work()
+        current, = self.step('b', name='asset_undo', version=1, continuation=self.e.work.key)
+        self.assertEqual(current['previousJob'], first['id'])
+        self.feedback(current, obs='edited', version=2)
+        revoke = dict(type='remote', payload=dict(toolCallCancellation=dict(ids=['a'])))
+        self.assertEqual(self.e.handle(revoke), [dict(type='resource_end', id=current['id'])])
+        self.assertIsNone(self.e.work)
+        self.assertEqual(self.e.handle(revoke), [])
+
+    def test_omni_closing_tool_response_is_not_the_final_decision(self):
+        self.e.handle(dict(type='open', protocol='omni', model='future:9', desktop=True, resourceTracking=True))
+        def remote(kind, **fields):
+            return self.e.handle(dict(type='remote', payload=dict(type=kind, **fields)))
+        for kind in ('session.created', 'session.updated', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped'):
+            remote(kind)
+        remote('input_audio_buffer.committed', item_id='voice')
+        remote('response.created', response=dict(id='r1'))
+        job, = remote('response.function_call_arguments.done', name='text_replace', response_id='r1', call_id='a',
+                      arguments=json.dumps(dict(version=0, text='草稿')))
+        self.feedback(job, obs='edited', version=1)
+        create, = remote('response.done', response=dict(id='r1', status='completed'))
+        self.assertEqual(create['payload']['type'], 'response.create')
+        self.assertTrue(self.e.work.key)
+        remote('response.created', response=dict(id='r2'))
+        self.assertEqual(remote('response.done', response=dict(id='r1', status='completed')), [])
+        end, = remote('response.done', response=dict(id='r2', status='completed'))
+        self.assertEqual(end, dict(type='resource_end', id=job['id']))
+        self.assertIsNone(self.e.work)
+
+    def test_resource_omni_result(self):
+        self.e.handle(dict(type='open', model=OMNI[0], desktop=True))
+        setup, = self.e.remote(dict(type='session.created'))
+        self.assertIn('text_replace', [t['function']['name'] for t in setup['payload']['session']['tools']])
+        for kind in ['session.updated', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
+            self.e.remote(dict(type=kind))
+        self.e.remote(dict(type='input_audio_buffer.committed', item_id='voice'))
+        self.e.remote(dict(type='response.created', response=dict(id='r')))
+        job, = self.e.remote(dict(type='response.function_call_arguments.done', name='text_replace',
+                                  response_id='r', call_id='a', arguments=json.dumps(dict(version=0, text='春天的花园'))))
+        self.assertEqual(job['responseID'], 'r')
+        self.e.remote(dict(type='response.done', response=dict(id='r', status='completed')))
+        self.e.handle(dict(type='mic', data='AA=='))
+        result = self.feedback(job, obs='edited', version=1)
+        self.assertIn('edited', str(result))
+        self.assertIn('next_key', str(result))
+        self.assertNotIn('春天的花园', str(result))
+        self.assertIsNone(self.e.pending)
+
     def test_open_click_switch_finish(self):
         native, = self.step()
         self.assertEqual(native['step']['index'], 1)
@@ -62,6 +511,7 @@ class DesktopTests(unittest.TestCase):
             prompt = setup['payload']['setup']['systemInstruction']['parts'][0]['text']
             self.assertNotIn('app_action', prompt)
             self.assertNotIn('desktop_step', prompt)
+            self.assertNotIn('write_textedit', prompt)
             e.remote({'setupComplete': {}})
             out = e.remote(dict(toolCall=dict(functionCalls=[dict(
                 id='x', name='app_action', args=dict(app='Edge', action='open_app'))])))
@@ -213,12 +663,306 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(self.feedback(job))
         self.assertIsNone(self.e.page_task)
 
-    def test_step_limit(self):
-        job, = self.step()
+    def test_duplicate_native_target_is_not_an_action(self):
+        for target in ('', '计算器'):
+            self.setUp()
+            native, = self.step(**dict(self.start, target=target))
+            self.assertEqual(native['type'], 'native')
+            self.assertNotIn('target', native)
+
+    def test_app_conflict_after_switch(self):
+        self.feedback(self.step()[0])
+        switch, = self.step('next', action='switch_app', app='文本编辑', key='0123abcd')
+        self.feedback(switch, '1234abcd')
+        out = self.step('wrong', action='type_text', target='正文', text='春天', app='计算器', key='1234abcd')
+        self.assertIn('app_conflict', str(out))
+        self.assertIsNone(self.e.pending)
+
+    def test_local_hit_binds_action_and_job(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='click', target='数字七', key='0123abcd')
+        hit = dict(type='local_point', id=job['id'], callID='b', target='数字七', action='click', x=300, y=400)
+        for invalid in [dict(id='unknown'), dict(callID='a'), dict(action='type_text'), dict(target='数字八'),
+                        dict(x=True), dict(x=1001), dict(y=-1), dict(x=0, y=0)]:
+            self.assertFalse(self.e.handle(dict(hit, **invalid)))
+            self.assertFalse(self.e.pending.presented)
+        points, = self.e.handle(hit)
+        self.assertEqual(points['source'], 'ax')
+        self.assertTrue(points['executable'])
+        self.assertFalse(self.e.handle(hit))
+        self.assertIn('next_key', str(self.feedback(job, '1234abcd', 'window_changed')))
+
+    def test_indexed_search_and_hover_have_one_bound_point(self):
+        for action, target, extra in [('search', '搜索框', {'text': '春天'}), ('hover', '显示选项', {})]:
+            with self.subTest(action=action):
+                self.setUp()
+                self.feedback(self.step()[0])
+                job, = self.step('b', key='0123abcd', action=action, target=target, **extra)
+                hit = dict(type='local_point', id=job['id'], callID='b', target=target, action=action, x=311, y=400)
+                for invalid in (dict(callID='a'), dict(action='click'), dict(target='别的控件'), dict(x=False)):
+                    self.assertEqual(self.e.handle(dict(hit, **invalid)), [])
+                result, = self.e.handle(hit)
+                self.assertEqual((result['source'], result['action'], result['click']), ('ax', action, False))
+                self.assertNotIn('春天', str(result))
+                self.assertEqual(self.e.handle(hit), [])
+                self.assertEqual(self.e.handle(dict(type='answers', id=job['id'], entries=[])), [])
+                if action == 'search':
+                    self.assertNotIn('next_key', str(self.feedback(job, '12345678', 'changed')))
+
+    def test_index_does_not_accept_other_gestures(self):
+        for action in ('double_click', 'right_click', 'scroll_up'):
+            self.setUp()
+            self.feedback(self.step()[0])
+            job, = self.step('b', key='0123abcd', action=action, target='显示选项')
+            hit = dict(type='local_point', id=job['id'], callID='b', target='显示选项', action=action, x=311, y=400)
+            self.assertEqual(self.e.handle(hit), [])
+            self.assertFalse(self.e.pending.presented)
+
+    def test_local_field_still_needs_readback_and_frame(self):
+        for obs, frame, expected in [('entered', self.jpeg, True), ('changed', self.jpeg, False), ('entered', 'bad', False)]:
+            self.setUp()
+            self.feedback(self.step(**dict(self.start, app='文本编辑', goal='填写正文'))[0])
+            job, = self.step('b', action='type_text', target='文档正文', text='春天', key='0123abcd')
+            hit, = self.e.handle(dict(type='local_point', id=job['id'], callID='b', target='文档正文', action='type_text', x=300, y=400))
+            self.assertNotIn('春天', str(hit))
+            out = self.feedback(job, '2345abcd', obs, frame=frame)
+            self.assertEqual('next_key' in str(out), expected)
+
+    def pause(self, index=1, key='cccc1234', first='a'):
+        msg = dict(type='remote', payload=dict(voiceActivity=dict(type='ACTIVITY_START')),
+                   checkpoint=dict(first=first, key=key, index=index))
+        out = self.e.handle(msg)
+        self.e.remote(dict(voiceActivity=dict(type='ACTIVITY_END')))
+        return out
+
+    def test_guide_is_read_only_and_does_not_grant_a_followup_action(self):
+        job, = self.step(name='locate_target', action='point', target='搜索框')
+        entry = dict(model=job['requests'][0]['model'], body=dict(choices=[dict(
+            finish_reason='stop', message=dict(content='{"x":230,"y":410}'))]))
+        result, = self.e.handle(dict(type='answers', id=job['id'], entries=[entry]))
+        self.assertFalse(result['executable'])
+        self.assertFalse(result['click'])
+        receipt = self.e.handle(dict(type='finish', id=job['id'], status='preview_only'))
+        self.assertIn('preview_only', str(receipt))
+        self.assertNotIn('next_key', str(receipt))
+        self.assertFalse(self.feedback(job, obs='changed'))
+        self.assertIsNone(self.e.page_task)
+        late = self.step('same-turn', name='locate_target', action='click', target='搜索框')
+        self.assertFalse(any(m['type'] in ('native', 'capture') for m in late))
+        self.assertIsNone(self.e.pending)
+
+    def test_typed_followup_after_guide_requires_fresh_location(self):
+        first, = self.step(name='locate_target', action='point', target='刷新按钮')
+        entry = dict(model=first['requests'][0]['model'], body=dict(choices=[dict(
+            finish_reason='stop', message=dict(content='{"x":420,"y":110}'))]))
+        self.e.handle(dict(type='answers', id=first['id'], entries=[entry]))
+        self.e.handle(dict(type='finish', id=first['id'], status='preview_only'))
+        self.e.handle(dict(type='text', text='现在点击刷新按钮'))
+        fresh, = self.step('second', name='locate_target', action='click', target='刷新按钮')
+        self.assertEqual(fresh['type'], 'capture')
+        self.assertNotEqual(first['id'], fresh['id'])
+        self.assertFalse(self.e.handle(dict(type='answers', id=first['id'], entries=[entry])))
+        self.assertFalse(self.e.pending.valid_points)
+        self.assertIn('rejected', str(self.feedback(fresh, obs='changed')))
+
+    def test_takeover_during_step_gap_invalidates_all_continuations(self):
+        self.feedback(self.step()[0])
+        self.assertEqual(self.e.handle(dict(type='takeover')), [dict(type='page_end')])
+        self.assertIsNone(self.e.page_task)
+        self.assertIn('0123abcd', self.e.retired_keys)
+        for uid, action, fields in [('b', 'click', dict(target='数字七')),
+                                    ('c', 'switch_app', dict(app='Safari')),
+                                    ('d', 'finish', {})]:
+            late = self.step(uid, action=action, key='0123abcd', **fields)
+            self.assertFalse(any(m['type'] in ('native', 'capture', 'page_ready') for m in late))
+            self.assertIsNone(self.e.pending)
+        self.assertFalse(self.e.handle(dict(type='request_resume', checkpoint='0123abcd')))
+
+    def test_takeover_is_not_cleared_by_new_turn_or_new_tool_id(self):
+        self.feedback(self.step()[0])
+        self.e.handle(dict(type='takeover'))
+        self.assertTrue(self.e.user_in_control)
+        self.assertEqual(self.e.handle(dict(type='takeover')), [])
+        self.e.handle(dict(type='cancel'))
+        self.assertFalse(self.e.handle(dict(type='probe', target='数字七', click=True)))
+        for name, args in [('desktop_step', self.start), ('app_action', dict(action='open_app', app='Safari')),
+                           ('text_replace', dict(version=0, text='春天')),
+                           ('locate_target', dict(action='click', target='数字七'))]:
+            for activity in ('ACTIVITY_START', 'ACTIVITY_END'):
+                self.e.remote(dict(voiceActivity=dict(type=activity)))
+            out = self.step('late-' + name, name=name, **args)
+            self.assertIn('user_in_control', str(out))
+            self.assertIn('SILENT', str(out))
+            self.assertIsNone(self.e.pending)
+            self.assertIsNone(self.e.page_task)
+        self.assertTrue(self.e.handle(dict(type='mic', data='AA==')))
+        self.assertTrue(self.e.handle(dict(type='text', text='只解释这一步')))
+        caption = self.e.remote(dict(serverContent=dict(outputTranscription=dict(text='说明'))))
+        self.assertIn('caption', str(caption))
+        self.e.handle(dict(type='close'))
+        self.e.handle(dict(type='open', model='lab/future', protocol='bidi', desktop=True))
+        self.e.remote({'setupComplete': {}})
+        self.assertEqual(self.step('fresh')[0]['type'], 'native')
+
+    def test_takeover_discards_inflight_local_points_feedback_and_pause(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='click', target='数字七', key='0123abcd')
+        out = self.e.handle(dict(type='takeover'))
+        self.assertEqual([m['type'] for m in out], ['clear', 'page_end', 'wire'])
+        self.assertNotIn('next_key', str(out))
+        self.assertEqual(self.e.handle(dict(type='local_point', id=job['id'], callID='b', action='click',
+                                            target='数字七', x=350, y=620)), [])
+        self.assertFalse(self.feedback(job, 'ffeeddcc', 'changed'))
+        self.setUp()
+        self.feedback(self.step()[0])
+        self.pause()
+        self.e.handle(dict(type='takeover'))
+        self.assertIn('cccc1234', self.e.retired_keys)
+        self.assertIsNone(self.e.page_task)
+        self.assertFalse(self.e.handle(dict(type='request_resume', checkpoint='cccc1234')))
+
+    def test_menu_pause_requires_new_speech_then_recheck(self):
+        self.feedback(self.step()[0])
+        out = self.e.handle(dict(type='pause', checkpoint=dict(first='a', index=1, key='dcba1234')))
+        self.assertEqual(out, [dict(type='interrupt', paused=True)])
+        self.e.remote(dict(serverContent=dict(turnComplete=True)))
+        self.assertNotIn('native', str(self.step('old', action='resume', key='resume')))
+        self.assertTrue(self.e.page_task.paused)
+        self.assertFalse(self.e.pending)
+        self.pause(key='fefe1111')
+        review, = self.step('new', action='resume', key='resume')
+        self.assertEqual(review['action'], 'resume')
+        self.assertEqual(review['step']['key'], 'fefe1111')
+        result = self.feedback(review, '5678abcd', status='rechecked')
+        self.assertIn('5678abcd', str(result))
+        self.assertEqual(len(self.e.page_task.history), 1)
+
+    def test_menu_pause_drops_candidate_and_cancel_is_final(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='click', target='数字七', key='0123abcd')
+        out = self.e.handle(dict(type='pause', checkpoint=dict(first='a', index=2, key='dddd1111')))
+        self.assertEqual(out[0], dict(type='interrupt', paused=True))
+        self.assertIn('SILENT', str(out))
+        self.assertNotIn('dddd1111', str(out))
+        self.assertFalse(self.feedback(job, '4444cccc', 'changed'))
+        self.assertTrue(self.e.page_task.paused)
+        self.e.handle(dict(type='cancel'))
+        self.assertIsNone(self.e.page_task)
+        self.assertFalse(self.e.handle(dict(type='pause')))
+
+    def test_gemini_menu_resume_without_voice_events(self):
+        self.feedback(self.step()[0])
+        self.e.handle(dict(type='pause', checkpoint=dict(first='a', index=1, key='dcba1234')))
+        self.assertFalse(self.e.handle(dict(type='request_resume', checkpoint='stale')))
+        self.assertTrue(self.e.page_task.waiting_for_speech)
+        cmd = dict(type='request_resume', checkpoint='dcba1234', text='not forwarded')
+        wire, = self.e.handle(cmd)
+        self.assertEqual(wire['type'], 'wire')
+        self.assertNotIn('dcba1234', str(wire))
+        self.assertNotIn('not forwarded', str(wire))
+        self.assertFalse(self.e.handle(cmd))
+        self.assertTrue(self.e.page_task.paused)
+        self.assertIsNone(self.e.pending)
+        review, = self.step('review', action='resume', key='resume')
+        self.assertEqual(review['action'], 'resume')
+        self.assertFalse(self.e.handle(cmd))
+        result = self.feedback(review, '5678abcd', status='rechecked')
+        self.assertIn('5678abcd', str(result))
+        self.assertFalse(self.e.handle(cmd))
+
+    def test_menu_pause_rejects_mismatched_progress(self):
+        for index in (True, 1.0, 2, None):
+            self.setUp()
+            self.feedback(self.step()[0])
+            out = self.e.handle(dict(type='pause', checkpoint=dict(first='a', index=index, key='dcba1234')))
+            self.assertEqual(out[0], dict(type='interrupt'))
+            self.assertIsNone(self.e.page_task)
+
+    def test_omni_menu_pause_suppresses_old_response(self):
+        self.test_omni_waits_for_new_commit()
+        out = self.e.handle(dict(type='pause', checkpoint=dict(first='a', index=1, key='dcba1234')))
+        self.assertEqual(out, [dict(type='interrupt', paused=True)])
+        self.assertFalse(self.e.remote(dict(type='response.created', response=dict(id='old'))))
+        self.assertFalse(self.e.remote(dict(type='response.audio.delta', response_id='old', delta='AA==')))
+        self.assertTrue(self.e.page_task.waiting_for_speech)
+        out = self.e.handle(dict(type='remote', payload=dict(type='input_audio_buffer.speech_started'),
+                                 checkpoint=dict(first='a', index=1, key='abcd1234')))
+        self.assertEqual(out, [dict(type='interrupt', paused=True)])
+        self.assertFalse(self.e.page_task.waiting_for_speech)
+        self.assertTrue(self.e.page_task.paused)
+
+    def test_resume_rechecks_without_replaying(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='click', target='数字七', key='0123abcd')
+        self.points(job)
+        self.feedback(job, 'abcd1234', 'changed')
+        self.assertEqual(self.pause(2), [dict(type='interrupt', paused=True)])
+        self.assertNotIn('capture', str(self.step('late', action='click', target='数字三', key='abcd1234')))
+        self.assertTrue(self.e.page_task.paused)
+        review, = self.step('review', action='resume', key='resume')
+        self.assertEqual(review['step']['key'], 'cccc1234')
+        self.assertEqual(review['action'], 'resume')
+        out = self.feedback(review, '5555aaaa', status='rechecked')
+        self.assertIn('5555aaaa', str(out))
+        self.assertEqual(len(self.e.page_task.history), 2)
+        self.assertEqual(self.e.page_task.last_target, '数字七')
+        stale = self.step('old', action='click', target='数字八', key='abcd1234')
+        self.assertIn('stale', str(stale))
+        self.assertEqual(self.e.page_task.key, '5555aaaa')
+        self.step('replay', action='click', target='数字七', key='5555aaaa')
+        self.assertIsNone(self.e.pending)
+
+    def test_pause_clears_unposted_candidate(self):
+        self.feedback(self.step()[0])
+        job, = self.step('b', action='click', target='数字七', key='0123abcd')
+        self.pause(2)
+        self.assertIsNone(self.e.pending)
+        self.assertFalse(self.feedback(job, '8888abcd', 'changed'))
+        self.assertEqual(len(self.e.page_task.history), 1)
+        self.assertTrue(self.e.page_task.paused)
+        self.e.handle(dict(type='cancel'))
+        self.assertIsNone(self.e.page_task)
+        self.assertNotIn('native', str(self.step('x', action='resume', key='resume')))
+
+    def test_pause_requires_matching_local_checkpoint(self):
+        for invalid in [dict(first='other'), dict(index=2), dict(key='0123abcd'), dict(key='invalid')]:
+            self.setUp()
+            self.feedback(self.step()[0])
+            self.pause(**invalid)
+            self.assertIsNone(self.e.page_task)
+
+    def test_resume_requires_new_image(self):
+        self.feedback(self.step()[0])
+        self.pause()
+        review, = self.step('review', action='resume', key='resume')
+        out = self.feedback(review, '7777abcd', frame='invalid', status='rechecked')
+        self.assertNotIn('next_key', str(out))
+        self.assertIsNone(self.e.page_task)
+
+    def test_cropped_page_still_stops_at_eight(self):
+        self.e.handle(dict(type='open', model=GEMINI[0], page=True))
+        self.e.remote({'setupComplete': {}})
+        self.assertIn('最多 8 步', self.e.codec.prompt)
+        key = 'start'
         for i in range(1, 9):
+            args = dict(key=key, action='scroll_down', target='列表')
+            if i == 1:
+                args['goal'] = '浏览列表'
+            job, = self.step(str(i), name='page_step', **args)
+            self.points(job)
+            key = '%08x' % i
+            out = self.feedback(job, key, 'changed')
+            self.assertEqual('next_key' in str(out), i < 8)
+        self.assertIsNone(self.e.page_task)
+
+    def test_step_limit(self):
+        self.assertIn('最多 16 步', self.e.codec.prompt)
+        job, = self.step()
+        for i in range(1, 17):
             key = '%08x' % i
             out = self.feedback(job, key)
-            if i < 8:
+            self.assertEqual('next_key' in str(out), i < 16)
+            if i < 16:
                 job, = self.step(str(i), key=key, action='switch_app', app='App' + str(i))
         self.assertNotIn('next_key', str(out))
         self.assertIsNone(self.e.page_task)
@@ -270,7 +1014,68 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn('next_key', str(self.feedback(switch)))
         self.assertIsNone(self.e.page_task)
 
-    def test_omni_waits_for_new_commit(self):
+    def test_paused_task_requires_explicit_resume_and_handles_revocation(self):
+        self.feedback(self.step()[0])
+        self.pause()
+        out = self.step('b', action='resume', key='resume', app='Safari')
+        self.assertNotIn('native', str(out))
+        self.assertTrue(self.e.page_task.paused)
+        self.e.remote(dict(toolCallCancellation=dict(ids=['a'])))
+        self.assertIsNone(self.e.page_task)
+        self.assertNotIn('native', str(self.step('c', action='resume', key='resume')))
+
+    def test_cancelled_task_token_cannot_kill_new_job(self):
+        self.feedback(self.step()[0])
+        self.step('cancel', name='cancel_target', action='cancel')
+        self.e.remote(dict(voiceActivity=dict(type='ACTIVITY_START')))
+        self.e.remote(dict(voiceActivity=dict(type='ACTIVITY_END')))
+        fresh, = self.step('fresh')
+        stale = self.step('late', key='0123abcd', action='click', target='数字七')
+        self.assertEqual([msg['type'] for msg in stale], ['wire'])
+        self.assertEqual(self.e.pending.uid, fresh['id'])
+        self.assertEqual(self.e.page_task.calls, ['fresh'])
+
+    def test_omni_resume_waits_for_feedback_commit(self):
+        self.test_omni_waits_for_new_commit()
+        out = self.e.handle(dict(type='remote', payload=dict(type='input_audio_buffer.speech_started'),
+                                 checkpoint=dict(index=1, first='a', key='abcd1234')))
+        self.assertEqual(out, [dict(type='interrupt', paused=True)])
+        self.e.remote(dict(type='input_audio_buffer.speech_stopped'))
+        self.e.remote(dict(type='input_audio_buffer.committed', item_id='voice3'))
+        self.e.remote(dict(type='response.created', response=dict(id='new')))
+        review, = self.e.remote(dict(type='response.function_call_arguments.done', name='desktop_step',
+                                     response_id='new', call_id='b', arguments=json.dumps(dict(action='resume', key='resume'))))
+        self.e.remote(dict(type='response.done', response=dict(id='new', status='completed')))
+        self.e.handle(dict(type='mic', data='AA=='))
+        out = self.feedback(review, '4444abcd', status='rechecked')
+        self.assertNotIn('next_key', str(out))
+        self.assertFalse(self.e.remote(dict(type='input_audio_buffer.committed', item_id='voice3')))
+        verified = self.e.remote(dict(type='input_audio_buffer.committed', item_id='image4'))
+        self.assertIn('rechecked', str(verified))
+        self.assertIn('4444abcd', str(verified))
+        self.assertNotIn('abcd1234', str(verified))
+
+    def test_omni_takeover_before_frame_ack_never_releases_continuation(self):
+        self.omni_pending_commit()
+        self.assertIsNotNone(self.e.pending.awaiting_commit)
+        out = self.e.handle(dict(type='takeover'))
+        self.assertNotIn('response.create', str(out))
+        self.assertIsNone(self.e.pending)
+        self.assertIsNone(self.e.page_task)
+        ack = self.e.remote(dict(type='input_audio_buffer.committed', item_id='audio2'))
+        self.assertNotIn('page_ready', str(ack))
+        self.assertNotIn('next_key', str(ack))
+        for kind in ['input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
+            self.e.remote(dict(type=kind))
+        self.e.remote(dict(type='input_audio_buffer.committed', item_id='voice3'))
+        self.e.remote(dict(type='response.created', response=dict(id='next')))
+        late = self.e.remote(dict(type='response.function_call_arguments.done', name='desktop_step',
+                                  response_id='next', call_id='fresh', arguments=json.dumps(self.start)))
+        self.assertIn('user_in_control', str(late))
+        self.assertNotIn('response.create', str(late))
+        self.assertIsNone(self.e.pending)
+
+    def omni_pending_commit(self, **extra):
         self.e.handle(dict(type='open', model=OMNI[0], desktop=True))
         for kind in ['session.created', 'session.updated', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
             self.e.remote(dict(type=kind))
@@ -281,10 +1086,67 @@ class DesktopTests(unittest.TestCase):
                                   response_id='r', call_id='a', arguments=json.dumps(self.start)))
         self.e.remote(dict(type='response.done', response=dict(id='r', status='completed')))
         self.e.handle(dict(type='mic', data='AA=='))
-        out = self.feedback(job)
+        out = self.feedback(job, **extra)
         self.assertEqual([m['payload']['type'] for m in out], ['input_image_buffer.append', 'input_audio_buffer.commit'])
         self.assertFalse(self.e.remote(ack))
         self.assertFalse(self.e.remote(dict(type=ack['type'])))
+        return ack
+
+    def test_omni_batch_waits_for_each_ack_and_replies_only_to_original_call(self):
+        rows = [dict(node=f'{i:032x}', name=name, role='AXButton', x=i, y=200, depth=2,
+                     enabled=True, native=True) for i, name in enumerate(['列表', '详情'], 1)]
+        ack = self.omni_pending_commit(controls=rows)
+        self.e.remote(dict(ack, item_id='audio2'))
+        self.e.remote(dict(type='response.created', response=dict(id='r2')))
+        args = dict(key='0123abcd', action='click', target='列表', control='0123abcd:1',
+                    then=[dict(action='click', target='详情', control='0123abcd:2')])
+        job, = self.e.remote(dict(type='response.function_call_arguments.done', name='desktop_step',
+                                  response_id='r2', call_id='batch', arguments=json.dumps(args)))
+        self.e.remote(dict(type='response.done', response=dict(id='r2', status='completed')))
+        for i in (1, 2):
+            self.assertEqual(job['responseID'], 'r2')
+            point, = self.e.handle(dict(type='local_point', id=job['id'], callID=job['callID'], action='click', target=job['target'], x=i, y=200))
+            self.assertEqual(point['type'], 'points')
+            self.e.handle(dict(type='mic', data='AA=='))
+            out = self.feedback(job, f'abcd000{i}', 'changed', controls=rows)
+            self.assertEqual([m['payload']['type'] for m in out], ['input_image_buffer.append', 'input_audio_buffer.commit'])
+            ready, *tail = self.e.remote(dict(ack, item_id=f'audio{i+2}'))
+            self.assertEqual(ready['type'], 'page_ready')
+            if i == 1:
+                job, = tail
+                self.assertEqual(job['batchRoot'], 'batch')
+            else:
+                self.assertEqual(tail[0]['payload']['item']['call_id'], 'batch')
+                self.assertEqual(tail[1]['payload']['type'], 'response.create')
+
+    def test_control_index_waits_for_new_commit(self):
+        ack = self.omni_pending_commit(controls=[dict(role='AXSearchField', x=80, y=150, value='private')])
+        self.assertFalse(self.e.page_task.controls)
+        _, result, _ = self.e.remote(dict(ack, item_id='audio2'))
+        body = json.loads(result['payload']['item']['output'])
+        self.assertEqual(body['controls'], [dict(role='AXSearchField', ref='0123abcd:1', x=80, y=150)])
+        self.assertNotIn('private', str(result))
+
+    def test_omni_refresh_ack_keeps_not_executed_status(self):
+        self.test_omni_waits_for_new_commit()
+        self.e.remote(dict(type='response.created', response=dict(id='next')))
+        args = dict(action='search', target='搜索框', text='样本', key='0123abcd')
+        job, = self.e.remote(dict(type='response.function_call_arguments.done', name='desktop_step',
+                                  response_id='next', call_id='b', arguments=json.dumps(args)))
+        self.e.remote(dict(type='response.done', response=dict(id='next', status='completed')))
+        self.e.handle(dict(type='mic', data='AA=='))
+        out = self.feedback(job, 'abcd0002', 'refreshed', status='not_executed')
+        self.assertNotIn('next_key', str(out))
+        self.assertFalse(self.e.remote(dict(type='input_audio_buffer.committed', item_id='audio2')))
+        ready, reply, _ = self.e.remote(dict(type='input_audio_buffer.committed', item_id='fresh'))
+        self.assertEqual(ready['type'], 'page_ready')
+        result = json.loads(reply['payload']['item']['output'])
+        self.assertEqual((result['next_key'], result['status']), ('abcd0002', 'not_executed'))
+        self.assertNotIn('样本', str(result))
+        self.assertEqual([i['action'] for i in result['recent']], ['open_app'])
+
+    def test_omni_waits_for_new_commit(self):
+        ack = self.omni_pending_commit()
         ready, result, resume = self.e.remote(dict(ack, item_id='audio2'))
         self.assertEqual(ready['type'], 'page_ready')
         self.assertIn('next_key', result['payload']['item']['output'])

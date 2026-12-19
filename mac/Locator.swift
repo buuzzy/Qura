@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import ScreenCaptureKit
 
 /// Live model cancellations arrive directly on the socket. Remember them across
 /// jobs, but not across sessions. IDs are not drawn, logged or persisted.
@@ -17,20 +18,37 @@ struct Revocations {
     }
 }
 
-/// A drag is one user action but two billable predictions. A fast follow-up
-/// waits for the one-second interval rather than queuing more work.
+/// Host-only lineage. Never accept a model's continuation key in place of the last local job ID.
+struct ResourceChain {
+    private(set) var last: String?
+    private var calls: [(String, String?)] = []
+    private var deadline: TimeInterval = 0
+    private var waitUntil: TimeInterval = 0
+    var active: Bool { last != nil }
+    mutating func begin(id: String, previous: String?, call: String, response: String?, at time: TimeInterval) throws {
+        guard previous == last, !id.isEmpty, id != last, calls.count < 8,
+              !calls.contains(where: { $0.0 == call }), !active || time < waitUntil else { throw Problem("stale") }
+        if !active { deadline = time + 180 }
+        last = id; calls.append((call, response)); waitUntil = 0
+    }
+    mutating func wait(at time: TimeInterval) -> TimeInterval {
+        waitUntil = min(deadline, time + 35)
+        return max(0, waitUntil - time)
+    }
+    func revoked(by list: Revocations) -> Bool {
+        calls.contains { list.contains(call: $0.0, response: $0.1) }
+    }
+}
+
+/// Jobs already serialize through their receipts. Account for calls without
+/// making a verified follow-up wait for an unrelated wall-clock tick.
 struct ActionBudget {
     static let limit = 20
     private var accepted: Set<String> = []
-    private var last: TimeInterval = -.infinity
     var available: Bool { accepted.count < Self.limit }
-    mutating func claim(_ call: String, at time: TimeInterval, followUp: Bool = false) throws -> TimeInterval {
+    mutating func claim(_ call: String) throws {
         guard available else { throw Problem("budget") }
-        guard !accepted.contains(call) else { throw Problem("bad_tool") }
-        let delay = max(0, last + 1 - time)
-        guard delay == 0 || (followUp && delay <= 1) else { throw Problem("rate") }
-        accepted.insert(call); last = time + delay
-        return delay
+        guard accepted.insert(call).inserted else { throw Problem("bad_tool") }
     }
 }
 
@@ -39,6 +57,7 @@ struct ActionBudget {
 struct PointerPlan {
     let target: String
     let input: String?
+    let controlRef: String?
     let destination: String
     let action: PointerAction
     let models: [String]
@@ -49,13 +68,17 @@ struct PointerPlan {
     let response: String?
     var description: String { destination.isEmpty ? target : "起点：\(target)\n终点：\(destination)" }
     var comparison: Bool { models.count == 2 && action == .point }
+    @MainActor var guideDescription: String {
+        let start = Guides.targetLabel(target)
+        return destination.isEmpty ? start : "起点：\(start)\n终点：\(Guides.targetLabel(destination))"
+    }
 
     static func validID(_ value: String?) -> Bool {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.unicodeScalars.count <= 256 else { return false }
         return value.rangeOfCharacter(from: .controlCharacters) == nil
     }
-    @MainActor init(_ packet: Packet, prefs: Preferences, probe: Probe?, livePage: Bool?) throws {
+    @MainActor init(_ packet: Packet, prefs: Preferences, probe: Probe?, livePage: Bool?, visual: VisualConnection? = nil, chat: Bool = false) throws {
         guard let target = packet["target"] as? String, let destination = packet["destination"] as? String,
               let raw = packet["action"] as? String, let action = PointerAction(rawValue: raw),
               Spot.boolean(packet["click"]) == (action == .click),
@@ -74,13 +97,13 @@ struct PointerPlan {
             guard packet["text"] == nil else { throw Problem("protocol") }
             input = nil
         }
-        var expected = Array(repeating: prefs.primaryModel, count: action.arity)
+        var expected = Array(repeating: visual?.model ?? prefs.primaryModel, count: action.arity)
         if let livePage {
-            guard origin == "voice", probe == nil, Self.validID(call),
-                  prefs.isGoogle ? response == nil : Self.validID(response) else { throw Problem("bad_tool") }
+            guard origin == (chat ? "chat" : "voice"), probe == nil, Self.validID(call),
+                  (!chat && prefs.liveProtocol.requiresResponseID) ? Self.validID(response) : response == nil else { throw Problem("bad_tool") }
             if (livePage || packet["step"] != nil) && action != .point {
                 guard prefs.allowClick, let body = packet["step"] as? Packet, let step = PageStep(body),
-                      ClickGuard.eligible(step.goal) else { throw Problem("step") }
+                      (!livePage || step.index <= PageRun.pageLimit), ClickGuard.eligible(step.goal) else { throw Problem("step") }
                 self.step = step
             } else {
                 guard packet["step"] == nil else { throw Problem("step") }
@@ -93,6 +116,13 @@ struct PointerPlan {
             if probe.compare { expected = [prefs.holo, prefs.qwen] }
             step = nil
         }
+        if let value = packet["control"] {
+            guard livePage == false, let step = self.step, step.index > 1,
+                  action.isField || action == .click || action == .hover,
+                  let ref = value as? String else { throw Problem("step") }
+            _ = try NativeTarget.slot(ref, key: step.key, count: NativeTarget.capacity)
+            controlRef = ref
+        } else { controlRef = nil }
         guard incoming.count == expected.count, incoming.compactMap({ $0["model"] as? String }) == expected
         else { throw Problem("protocol") }
         self.target = target; self.destination = destination; self.action = action
@@ -123,11 +153,21 @@ struct PointerPlan {
         let plan: PointerPlan?
         var source: ScreenSource?
         var frame: Still?
+        var predictionViewport: CGRect?
+        var nativeHit: NativeTarget.Hit?
+        var priorIndex: NativeTarget.Index?
+        var directAX = false
+        var filter: SCContentFilter?
         var desktop: Desktop?
         var front: pid_t?
         var waiting = false
         var reviewing = false
         var posted = false
+        var commandStarted = false
+        var resuming = false
+        var refreshing = false
+        var currentWindow: DesktopFocus?
+        var inspecting: Bool { resuming || currentWindow != nil }
         var nativeStep: PageStep?
         var choice: WindowChoice?
         var navigation: WindowCommand?
@@ -137,6 +177,9 @@ struct PointerPlan {
         var awaitingFeedback = false
         var summary = ""
         let localID = UUID()
+        let startedAt = now()
+        var reviews = 0
+        var observationStarted: TimeInterval?
         var activityTitle = "应用操作"
         init(_ id: String, call: String?, response: String?, plan: PointerPlan? = nil) {
             self.id = id; callID = call; responseID = response; self.plan = plan
@@ -151,13 +194,101 @@ struct PointerPlan {
         let deadline: TimeInterval
     }
     private let guides = Guides()
+    private let resources = ResourceWorkspace()
+    private var resourceChain = ResourceChain()
+    private var resourceNote: String?
+    func endResources(_ id: String) {
+        guard resourceChain.last == id, job == nil else { return }
+        let note = resourceNote
+        reset(); dismiss()
+        if let note { notice(note) }
+    }
+    func hideArtwork() { resources.hide() }
+    var showingArtwork: Bool { resources.visible }
     private let pointer = PointerDriver()
     private var job: Job?
     private var pageRun: PageRun?
     private var binding: DesktopFocus?
+    private var needsGeometryRefresh = false
+    private var controlsForNextStep: (key: String, index: NativeTarget.Index)?
     var switchingSpace: Bool { job?.activating == true }
     private var operation: Task<Void, Never>?
     private var timer: Task<Void, Never>?
+    private var focusWatch: Task<Void, Never>?
+    private var mouseWatch: Any?
+    private var watchID: UUID?
+    private var waitStarted: TimeInterval?
+
+    var watchingDesktop: Bool { watchID != nil }
+    // The live uploader must not replace a background task's observation with
+    // an unrelated foreground display between decisions.
+    var backgroundSurface: Surface? {
+        guard let binding, binding.background else { return nil }
+        return binding.surface
+    }
+    var dispatchUnverified: Bool {
+        guard let job, !job.awaitingFeedback else { return false }
+        return job.posted || job.activating || job.commandStarted
+    }
+    // Only during a desktop operation. Keep input monitoring through deliberate
+    // app switches, but do not check the old window during activation. Never
+    // collect key values, field contents or mouse coordinates here.
+    private func stopWatching() {
+        watchID = nil; waitStarted = nil
+        focusWatch?.cancel(); focusWatch = nil
+        if let mouseWatch { NSEvent.removeMonitor(mouseWatch); self.mouseWatch = nil }
+    }
+    private func watchForIntervention() {
+        guard watchID == nil, pauseKey == nil else { return }
+        let id = UUID()
+        watchID = id; waitStarted = now()
+        mouseWatch = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+            // AppKit delivers event monitors on the main thread. Do not ignore
+            // a user's click just because it was close to our last dispatch.
+            MainActor.assumeIsolated {
+                guard let self, self.watchID == id, !PointerOrigin.isOwn(event.cgEvent) else { return }
+                self.cancelTask("你已接管，后续操作已停止。", .takenOver)
+            }
+        }
+        guard mouseWatch != nil else {
+            cancelTask("无法检测手动操作，已停止任务。", .stopped)
+            return
+        }
+        focusWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+                guard let self, self.watchID == id, self.checkWaitingWindow() else { return }
+            }
+        }
+    }
+    private func checkUserInput() throws {
+        guard let start = waitStarted else { return }
+        let elapsed = now() - start
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        if idle.isFinite && idle >= 0 && idle < elapsed {
+            cancelTask("检测到键盘操作，已停止后续步骤。", .takenOver)
+            throw CancellationError()
+        }
+    }
+    @discardableResult private func checkWaitingWindow() -> Bool {
+        guard watchingDesktop else { return true }
+        do { try checkUserInput() } catch { return false }
+        guard job?.activating != true, let binding else { return true }
+        do {
+            let latest = try binding.latestSurface()
+            if latest != binding.surface {
+                guard job == nil || job?.awaitingFeedback == true,
+                      scope.allowsTask(binding.entry), pageRun?.previous != nil else { throw Problem("focus") }
+                self.binding = try binding.updatingGeometry(to: latest)
+                controlsForNextStep = nil
+                needsGeometryRefresh = true
+            }
+        } catch {
+            cancelTask("原窗口已变化，已停止后续步骤。", .focusLost)
+            return false
+        }
+        return true
+    }
     private var previewID: String?
     private var previewCall: String?
     private var previewResponse: String?
@@ -169,6 +300,8 @@ struct PointerPlan {
     var avoid: (CGRect?) -> Void = { _ in }
     private func record(_ current: Job, _ stage: ActivityEvent.Stage, title: String? = nil) {
         guard job === current else { return }
+        if stage == .review { current.reviews += 1 }
+        if stage == .observing { current.observationStarted = now() }
         activity(ActivityEvent(localID: current.localID, step: current.step?.index,
                                action: title ?? current.activityTitle, stage: stage))
     }
@@ -181,7 +314,7 @@ struct PointerPlan {
         guard busy else { return }
         if let current = job { record(current, stage) }
         else { activity(ActivityEvent(localID: UUID(), step: pageRun?.index,
-                                      action: pageRun == nil ? "定位" : "连续任务", stage: stage)) }
+                                      action: resourceChain.active ? "作品任务" : (pageRun == nil ? "定位" : "连续任务"), stage: stage)) }
     }
     var send: (Packet) -> Void = { _ in }
     var show: (String, String, Approval?) -> Void = { _, _, _ in }
@@ -189,28 +322,86 @@ struct PointerPlan {
     var notice: (String) -> Void = { _ in }
     var stopSharing: (String) -> Void = { _ in }
     var cancelTask: (String, ActivityEvent.Stage) -> Void = { _, _ in }
-    var busy: Bool { manual != nil || job != nil || previewID != nil || pageRun != nil }
-    var alreadyPosted: Bool { job?.posted == true || pageRun?.previous != nil }
+    private var activeOperation: Bool { manual != nil || job != nil || previewID != nil || pageRun != nil }
+    var busy: Bool { activeOperation || resourceChain.active }
+    var showingGuide: Bool {
+        previewID != nil && previewCall != nil && job == nil && manual == nil && pageRun == nil
+    }
+    func dismissGuide() {
+        // The preview receipt was sent when the mark appeared. Do not send a
+        // second result or cancel a new turn while clearing the old drawing.
+        guard showingGuide else { return }
+        retireJob(); dismiss()
+    }
+    var alreadyPosted: Bool { dispatchUnverified || job?.posted == true || pageRun?.previous != nil }
 
     func resetSession() {
-        reset(); scope = AppScope(); budget = ActionBudget(); revoked = Revocations()
+        reset(); resources.reset(); scope = AppScope(); budget = ActionBudget(); revoked = Revocations()
     }
     func revoke(_ calls: [String] = [], response: String? = nil) {
         revoked.record(calls: calls, response: response)
-        if revoked.contains(call: job?.callID ?? previewCall, response: job?.responseID ?? previewResponse) ||
+        if resourceChain.revoked(by: revoked) || revoked.contains(call: job?.callID ?? previewCall, response: job?.responseID ?? previewResponse) ||
             pageRun?.calls.contains(where: { revoked.contains(call: $0.0, response: $0.1) }) == true {
             recordStop(.revoked); reset(); dismiss()
         }
     }
-    private func retireJob() {
+    private func retireJob(keepingWatch: Bool = false) {
+        if !keepingWatch { stopWatching() }
         operation?.cancel(); operation = nil
+        resources.cancelPending()
         timer?.cancel(); timer = nil
         pointer.release()
         job?.source?.stream.release()
+        if Trace.enabled, let current = job, let step = current.step {
+            let end = now()
+            var metrics: Packet = ["id": current.id, "step": step.index, "reviews": current.reviews,
+                                   "posted": current.posted, "refreshAttempt": current.refreshing,
+                                   "hostMs": Int((end - current.startedAt) * 1000)]
+            if let start = current.observationStarted { metrics["feedbackMs"] = Int((end - start) * 1000) }
+            Trace.log("step.timing", metrics)
+        }
         job = nil; manual = nil; previewID = nil; previewCall = nil; previewResponse = nil
         guides.clear(); avoid(nil)
     }
-    func reset() { retireJob(); pageRun = nil; binding = nil }
+    private var pauseKey: String?
+    private var pauseDeadline: TimeInterval?
+    func reset() {
+        retireJob(); pageRun = nil; binding = nil; controlsForNextStep = nil; needsGeometryRefresh = false
+        resourceChain = ResourceChain(); resourceNote = nil
+        pauseKey = nil; pauseDeadline = nil; scope.endTask()
+    }
+
+    var resumeCheckpoint: String? {
+        guard let until = pauseDeadline, now() < until else { return nil }
+        return pauseKey
+    }
+    private var recoverable: Bool {
+        guard let run = pageRun, binding != nil, run.previous != nil,
+              run.index < run.limit, now() < run.deadline else { return false }
+        return job == nil || (job?.plan?.step != nil && job?.posted == false && job?.awaitingFeedback == false)
+    }
+    var canPause: Bool { pauseKey == nil && recoverable }
+    func interrupt() -> Packet? {
+        guard recoverable, var run = pageRun, let key = run.pause(at: now()) else {
+            if let current = job, current.posted || current.activating { record(current, .partial) }
+            recordStop(.interrupted); reset(); dismiss(); return nil
+        }
+        if pauseKey == nil { recordStop(.paused) }
+        retireJob(); pageRun = run; pauseKey = key; controlsForNextStep = nil
+        // Repeated voice events rotate the checkpoint without extending the pause.
+        let until = pauseDeadline ?? min(now() + 30, run.deadline)
+        pauseDeadline = until
+        show("已暂停 · 共享中", "说“继续”重新核对，或取消任务。\n" + run.goal, nil)
+        schedule(until - now()) { [weak self] in
+            guard let self, self.pauseKey == key else { return }
+            self.cancelTask("暂停超时，已停止任务", .timeout)
+        }
+        return ["index": run.index, "key": key, "first": run.calls.first?.0 ?? ""]
+    }
+    func interruptedByCore(paused: Bool) {
+        if paused && pauseKey != nil { return }
+        recordStop(.interrupted); reset(); dismiss()
+    }
     func clear(_ id: String) {
         if job?.id == id || previewID == id { recordStop(.revoked); reset(); dismiss() }
     }
@@ -244,6 +435,7 @@ struct PointerPlan {
         guard job === current, !revoked.contains(call: current.callID, response: current.responseID) else {
             throw CancellationError()
         }
+        try checkUserInput()
         if let run = pageRun, now() >= run.deadline { throw Problem("timeout") }
     }
     private func finish(_ id: String, _ status: String, recorded: Bool = false) {
@@ -252,8 +444,32 @@ struct PointerPlan {
         }
         send(["type": "finish", "id": id, "status": status])
     }
+    // Recover a consumed step only before dispatch. The next action is chosen
+    // by the planner from a new snapshot, never replayed by the host.
+    private func refreshTarget(_ current: Job, code: String) -> Bool {
+        guard job === current, !current.refreshing, !current.awaitingFeedback,
+              !current.posted, !current.commandStarted, !current.activating,
+              ["stale", "not_found", "ambiguousControl", "fieldBusy"].contains(code),
+              let plan = current.plan, plan.execute, let step = plan.step,
+              let run = pageRun, run.canRefresh, run.index == step.index, now() < run.deadline,
+              let source = current.source, source.page == nil, let binding,
+              scope.allowsTask(binding.entry), budget.available, watchingDesktop, pauseKey == nil else { return false }
+        current.refreshing = true; current.waiting = false; current.reviewing = false
+        current.nativeHit = nil; current.field = nil; controlsForNextStep = nil
+        guides.clear(); source.stream.reserve()
+        Trace.log("operation.refresh", ["id": current.id, "code": code])
+        operation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try self.check(current); try binding.validate(); try source.validate()
+                try await self.observe(current, before: nil, spots: [])
+            } catch { if !Task.isCancelled { self.fail(current, problemCode(error), status: "stale") } }
+        }
+        return true
+    }
     private func fail(_ current: Job, _ code: String, status: String = "unavailable") {
         guard job === current else { return }
+        if status != "rejected", status != "timeout", refreshTarget(current, code: code) { return }
         if code == "pageChanged" || (code == "display" && current.source?.page != nil) {
             stopSharing((current.posted ? "操作已发出。" : "") + Problem("pageChanged").label)
             return
@@ -267,7 +483,8 @@ struct PointerPlan {
         // An interrupted double click or drag may already have posted events.
         // Never report it as safe to retry just because feedback failed.
         finish(current.id, current.posted ? "posted" : status, recorded: true)
-        if current.nativeStep != nil && current.posted { notice(Problem("focus").label) }
+        Trace.log("operation.failed", ["id": current.id, "code": code, "posted": current.posted])
+        if current.nativeStep != nil && current.posted { notice(Problem(["startupPanel", "windowChoice"].contains(code) ? code : "focus").label) }
         else { notice(current.posted ? Problem("partial").label : Problem(code).label) }
     }
     func hint(_ code: String) {
@@ -278,41 +495,207 @@ struct PointerPlan {
         if !busy { notice(Problem(code).label) }
     }
 
+    // Grant only from a live button bound to this job, never on discovery.
+    private func reviewApp(_ current: Job, entry: AppScope.Entry, text: String, until: TimeInterval,
+                           execute: @escaping @MainActor () -> Void) throws {
+        let fresh = !scope.entries.contains { $0.url == entry.url && $0.id == entry.id }
+        let detail = text + "\n" + entry.url.path + (fresh ? "\n记住应用仅在本次会话有效。" : "")
+        guard let display = current.source?.map, Bar.reviewTextHeight(detail) + 110 <= display.visible.height else { throw Problem("bad_target") }
+        let accept: (Bool) -> Void = { [weak self, weak current] remember in
+            guard let self, let current, self.job === current, current.reviewing else { return }
+            guard now() < until else { self.fail(current, "reviewExpired", status: "timeout"); return }
+            guard AppScope.Entry(entry.url)?.id == entry.id else { self.fail(current, "appScope"); return }
+            if current.nativeStep != nil {
+                do {
+                    try ClickGuard.checkAccess()
+                    try current.currentWindow?.validate()
+                } catch { self.fail(current, problemCode(error), status: "rejected"); return }
+            }
+            self.scope.grant(entry, remember: remember)
+            if current.nativeStep != nil { self.scope.approveTask(entry) }
+            execute()
+        }
+        record(current, .review)
+        let button = current.nativeStep != nil ? "允许本任务" : (fresh ? "仅允许这次" : "确认操作")
+        let approval = Approval(title: button, remember: fresh ? { accept(true) } : nil, perform: { accept(false) })
+        show(current.step == nil ? "核对应用操作" : "核对桌面任务", detail, approval)
+        timeout(current, after: until - now(), code: "reviewExpired")
+    }
+
+    // Resource proposals participate in the same identity, revocation and cancellation boundary as UI jobs.
+    func resource(_ packet: Packet, sharing: ScreenSource, requiresResponse: Bool) {
+        guard let id = packet["id"] as? String else { return }
+        let response = packet["responseID"] as? String
+        dismissGuide()
+        guard !activeOperation, sharing.page == nil, let call = packet["callID"] as? String, PointerPlan.validID(call),
+              (requiresResponse ? PointerPlan.validID(response) : response == nil),
+              !revoked.contains(call: call, response: response), let action = packet["action"] as? String,
+              let title = ResourceWorkspace.titles[action], let supplied = packet["data"] as? Packet
+        else {
+            if resourceChain.active && !activeOperation {
+                cancelTask("无法核对作品任务，已停止后续步骤。", .stopped)
+            } else { finish(id, "rejected") }
+            return
+        }
+        do {
+            guard packet["previousJob"] == nil || packet["previousJob"] is String else { throw Problem("stale") }
+            try resourceChain.begin(id: id, previous: packet["previousJob"] as? String, call: call, response: response, at: now())
+            timer?.cancel(); timer = nil
+            try checkUserInput()
+        } catch {
+            if resourceChain.active { cancelTask("作品任务已失效，已停止后续步骤。", .stopped) }
+            else { finish(id, "rejected") }
+            return
+        }
+        // Only the metadata query may bind to the host's latest revision.
+        let data: Packet = action == "asset_status" && supplied.isEmpty ? ["version": resources.version] : supplied
+        guard Spot.integer(data["version"]) == resources.version else {
+            reset(); dismiss()
+            send(["type": "finish", "id": id, "status": "stale", "version": resources.version]); return
+        }
+        let current = Job(id, call: call, response: response)
+        current.source = sharing; current.activityTitle = title; current.reviewing = true; job = current
+        do {
+            try sharing.validate()
+            let detail = try resources.review(action, data)
+            watchForIntervention()
+            guard job === current else { return }
+            try budget.claim(call)
+            let deadline = now() + 25
+            let run: () -> Void = { [weak self, weak current] in
+                guard let self, let current, self.job === current, current.reviewing else { return }
+                guard now() < deadline else { self.fail(current, "reviewExpired", status: "timeout"); return }
+                current.reviewing = false
+                self.record(current, .preparing); self.show(title, "本机处理中，可随时取消", nil)
+                self.timeout(current, after: 180)
+                self.operation = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        await Task.yield()
+                        try self.check(current)
+                        let (evidence, stage, note) = try await self.resources.perform(action, data, map: sharing.map, check: {
+                            try self.check(current); try sharing.validate()
+                        }, choosing: { opening in
+                            try self.check(current)
+                            // The system file panel is deliberately operated by the user.
+                            if opening { self.stopWatching() }
+                            else { self.watchForIntervention(); try self.check(current) }
+                        }, dispatch: { current.posted = true })
+                        try self.check(current)
+                        self.record(current, stage)
+                        var result = evidence; result["id"] = id; result["status"] = "posted"; result["type"] = "finish"
+                        // Keep the intervention monitor and cancel button alive while the model decides.
+                        // The system share picker takes over immediately and cannot continue a chain.
+                        if action == "share_options" {
+                            self.reset(); self.send(result); self.notice(note)
+                            return
+                        }
+                        self.retireJob(keepingWatch: true)
+                        self.resourceNote = note
+                        self.show("等待下一步 · 可取消", note, nil)
+                        let remaining = self.resourceChain.wait(at: now())
+                        self.schedule(remaining > 0 ? remaining : 2) { [weak self] in
+                            guard let self, self.resourceChain.last == id, self.job == nil else { return }
+                            self.cancelTask("等待下一步超时，已停止后续操作。", .timeout)
+                        }
+                        self.send(result)
+                    } catch {
+                        guard self.job === current, !Task.isCancelled else { return }
+                        self.fail(current, problemCode(error), status: problemCode(error) == "cancelled" ? "cancelled" : "unavailable")
+                    }
+                }
+            }
+            // Only metadata reads and reversible, in-memory drafts need no additional prompt.
+            // An overlay, file, media selection, OS change or share sheet always gets its own review.
+            if ResourceWorkspace.automatic.contains(action) {
+                run(); return
+            }
+            record(current, .review)
+            show(title, detail, Approval(title: "允许本次操作", cancel: { [weak self, weak current] in
+                guard let self, let current, self.job === current, current.reviewing else { return }
+                self.cancelTask("已取消后续操作", .cancelled)
+            }, perform: run))
+            timeout(current, after: deadline - now(), code: "reviewExpired")
+        } catch { fail(current, problemCode(error), status: "rejected") }
+    }
+
     // MARK: Application and focused-window commands (no grounding request)
-    func native(_ packet: Packet, prefs: Preferences, sharing: ScreenSource) {
+    func native(_ packet: Packet, prefs: Preferences, sharing: ScreenSource, requiresResponseID: Bool? = nil) {
         guard let id = packet["id"] as? String else { return }
         let response = packet["responseID"] as? String
         guard sharing.page == nil, job == nil, manual == nil,
               let action = packet["action"] as? String, let name = packet["app"] as? String,
               let call = packet["callID"] as? String, PointerPlan.validID(call),
-              prefs.isGoogle ? response == nil : PointerPlan.validID(response),
+              (requiresResponseID ?? prefs.liveProtocol.requiresResponseID) ? PointerPlan.validID(response) : response == nil,
               !revoked.contains(call: call, response: response) else { finish(id, "rejected"); return }
+        if action == "resume" {
+            do {
+                guard prefs.allowClick, let binding, var run = pageRun, let key = pauseKey,
+                      let until = pauseDeadline, now() < until,
+                      let body = packet["step"] as? Packet, let step = PageStep(body), key == step.key,
+                      (name == "当前" || binding.entry.names.contains(name.lowercased())), packet["window"] == nil,
+                      run.consume(step, call: call, response: response, time: now()) else { throw Problem("step") }
+                try binding.validate(); try sharing.validate()
+                guard budget.available else { throw Problem("budget") }
+                pageRun = run; pauseKey = nil; pauseDeadline = nil
+                let current = Job(id, call: call, response: response)
+                current.source = sharing; current.nativeStep = step; current.resuming = true
+                current.activityTitle = "恢复任务 · 核对原窗口"; job = current
+                watchForIntervention()
+                guard job === current else { return }
+                record(current, .checking); sharing.stream.reserve()
+                show("重新核对原窗口", step.goal, nil)
+                operation = Task { [weak self] in
+                    guard let self else { return }
+                    do { try self.check(current); try await self.observe(current, before: nil, spots: []) }
+                    catch { if !Task.isCancelled { self.fail(current, problemCode(error), status: "stale") } }
+                }
+            } catch { reset(); finish(id, "rejected"); notice(Problem(problemCode(error)).label) }
+            return
+        }
+        guard pauseKey == nil else { finish(id, "rejected"); return }
+        dismissGuide()
+        guard checkWaitingWindow() else { return }
         if packet["step"] != nil {
             do {
                 let selecting = action == "select_window"
+                let background = action == "bind_background"
+                let inspecting = action == "bind_current" || background
                 let navigating = ["go_back", "go_forward"].contains(action)
-                guard prefs.allowClick, selecting || navigating || ["open_app", "switch_app", "restore_window"].contains(action),
-                      (packet["window"] != nil) == selecting,
+                guard prefs.allowClick, inspecting || selecting || navigating || ["open_app", "switch_app", "restore_window"].contains(action),
+                      (packet["window"] != nil) == selecting, packet["control"] == nil,
                       let body = packet["step"] as? Packet, let step = PageStep(body),
-                      ClickGuard.eligible(step.goal), ClickGuard.eligible(name), !scope.entries.isEmpty
+                      ClickGuard.eligible(step.goal), ClickGuard.eligible(name),
+                      action == "bind_current" ? (step.index == 1 && name == "当前") : (name != "当前" || navigating)
                 else { throw Problem("step") }
-                let entry = try scope.resolve(name)
+                controlsForNextStep = nil
+                let entry = try scope.candidate(name)
                 if step.index == 1 {
                     guard pageRun == nil, !navigating else { throw Problem("step") }
                     reset()
-                    pageRun = PageRun(goal: step.goal, call: call, response: response, time: now())
+                    pageRun = PageRun(goal: step.goal, call: call, response: response, time: now(), desktop: true)
                 } else {
-                    guard var run = pageRun, let binding, selecting || ((binding.entry.id == entry.id) == navigating),
+                    guard var run = pageRun, let binding,
+                          selecting || (binding.background && action == "switch_app") || ((binding.entry.id == entry.id) == navigating),
                           run.consume(step, call: call, response: response, time: now()) else { throw Problem("step") }
                     try binding.validate()
                     pageRun = run
                 }
-                let delay = try budget.claim(call, at: now(), followUp: step.index > 1)
+                try budget.claim(call)
                 let current = Job(id, call: call, response: response)
                 current.nativeStep = step; current.source = sharing; current.reviewing = true; job = current
                 var title = AppScope.commands[action] ?? "选择窗口"
                 var context = ""
-                if selecting {
+                if background {
+                    current.currentWindow = try DesktopFocus(background: entry, display: sharing.map)
+                    title = "后台绑定 · 不切换前台"
+                } else if inspecting {
+                    // Pin the exact focused window before review. Never reactivate or raise it.
+                    let front = try FocusedWindow()
+                    current.currentWindow = try DesktopFocus(entry: entry, display: sharing.map, current: front)
+                    title = "核对当前窗口"
+                    context = " · " + ActivityEvent.label(front.app.localizedName ?? entry.id)
+                } else if selecting {
                     guard let hint = packet["window"] as? String else { throw Problem("windowChoice") }
                     let choice = try WindowChoice(entry: entry, hint: hint)
                     if let binding, CFEqual(binding.focus.window, choice.window) { throw Problem("step") }
@@ -326,37 +709,38 @@ struct PointerPlan {
                 }
                 current.activityTitle = title + " · " + ActivityEvent.label(name)
                 recordGoal(current)
-                let text = "任务：\(step.goal)\n\(title) · \(name)\(context)\n最多 8 步 / 90 秒"
+                let text = "任务：\(step.goal)\n\(title) · \(name)\(context)\n最多 \(PageRun.desktopLimit) 步 / \(PageRun.desktopSeconds) 秒"
                 let until = min(now() + 15, pageRun?.deadline ?? .infinity)
-                if step.index == 1 || selecting || navigating {
+                if step.index == 1 || selecting || !scope.allowsTask(entry) {
                     let approvalEnd = min(until, now() + ClickGuard.maxReview)
-                    record(current, .review)
-                    show("核对桌面任务", text, Approval(title: step.index == 1 ? "确认开始" : "确认操作") { [weak self, weak current] in
-                        guard let self, let current, self.job === current else { return }
-                        guard now() < approvalEnd else { self.fail(current, "reviewExpired", status: "timeout"); return }
-                        self.executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until, delay: delay)
-                    })
-                    timeout(current, after: approvalEnd - now(), code: "reviewExpired")
+                    let policy = background
+                        ? "本任务内只在后台使用该窗口的原生控件点击和空框输入，不移动鼠标、不切换前台。不按回车，输入可能即时联网。可随时接管。"
+                        : "本任务内可在此应用连续导航、点击普通控件、悬停、滚动及填写空框。不按回车，输入可能即时联网。可随时接管。"
+                    try reviewApp(current, entry: entry, text: text + "\n" + policy, until: approvalEnd) { [weak self, weak current] in
+                        guard let self, let current else { return }
+                        self.executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until)
+                    }
                 } else {
-                    executeNative(current, command: nil, action: action, name: name, text: text, until: until, delay: delay)
+                    executeNative(current, command: current.navigation, action: action, name: name, text: text, until: until)
                 }
             } catch { reset(); finish(id, "rejected"); notice(Problem(problemCode(error)).label) }
             return
         }
         guard pageRun == nil else { finish(id, "rejected"); return }
         reset()
-        guard !scope.entries.isEmpty else {
-            finish(id, "rejected"); notice("未授权 · 停止共享后从更多选择应用"); return
-        }
+        guard prefs.allowClick, ClickGuard.eligible(name) else { finish(id, "rejected"); return }
         let current = Job(id, call: call, response: response)
         current.source = sharing; job = current
         do {
-            _ = try budget.claim(call, at: now())
+            try budget.claim(call)
+            let entry = try scope.candidate(name)
+            let fresh = !scope.entries.contains { $0.url == entry.url }
+            var proposalScope = scope
+            proposalScope.grant(entry, remember: false) // detached copy for inspection only
             let command: WindowCommand?
             let text: String
             if let front = FrontAction(rawValue: action) {
-                guard prefs.allowClick else { throw Problem("enableActions") }
-                let proposal = try WindowCommand(front, name: name, scope: scope)
+                let proposal = try WindowCommand(front, name: name, scope: proposalScope)
                 command = proposal; text = "\(proposal.displayName) · \(front.title)"
                 current.activityTitle = front.title + " · " + ActivityEvent.label(proposal.displayName)
             } else if let title = AppScope.commands[action] {
@@ -365,40 +749,55 @@ struct PointerPlan {
             } else { throw Problem("bad_tool") }
             current.reviewing = true
             let until = now() + ClickGuard.maxReview
-            if let command, command.action.needsApproval(scope) {
-                record(current, .review)
-                let warning = command.action == .closeTab || command.action == .closeWindow ? "\n可能丢失未保存的内容。" : ""
-                show("核对前台窗口", text + warning, Approval(title: "确认\(command.action.title)") { [weak self, weak current] in
+            if fresh || command?.action.needsApproval(scope) == true {
+                let warning = command?.action == .closeTab || command?.action == .closeWindow ? "\n可能丢失未保存的内容。" : ""
+                try reviewApp(current, entry: entry, text: text + warning, until: until) { [weak self, weak current] in
                     if let current { self?.executeNative(current, command: command, action: action, name: name, text: text, until: until) }
-                })
-                timeout(current, after: until - now(), code: "reviewExpired")
+                }
             } else {
                 executeNative(current, command: command, action: action, name: name, text: text, until: until)
             }
         } catch { fail(current, problemCode(error), status: "rejected") }
     }
+
     private func executeNative(_ current: Job, command: WindowCommand?, action: String, name: String,
-                               text: String, until: TimeInterval, delay: TimeInterval = 0) {
+                               text: String, until: TimeInterval) {
         guard job === current, current.reviewing else { return }
+        watchForIntervention()
+        guard job === current else { return }
         current.reviewing = false; record(current, .preparing); show("应用操作", text, nil)
         guard now() < until else { fail(current, "reviewExpired", status: "timeout"); return }
         timeout(current, after: 8)
         operation = Task { [weak self] in
             guard let self else { return }
             do {
-                try await Task.sleep(nanoseconds: UInt64(max(delay, 0.35) * 1_000_000_000))
+                await Task.yield()
                 try self.check(current)
                 try self.binding?.validate()
                 try current.source?.validate()
                 guard now() < until else { throw Problem("stale") }
+                guard self.checkWaitingWindow() else { return }
+                if action == "bind_current" || action == "bind_background" {
+                    guard let pinned = current.currentWindow, self.binding == nil || pinned.background,
+                          self.scope.entries.contains(where: { $0.matches(pinned.focus.app) }) else { throw Problem("appScope") }
+                    try pinned.validate(); try self.check(current)
+                    self.binding = pinned
+                    self.record(current, .checking); current.source?.stream.reserve()
+                    try await self.observe(current, before: nil, spots: [])
+                    return
+                }
                 self.record(current, .native)
                 current.activating = ["switch_app", "open_app", "restore_window", "select_window"].contains(action)
                 current.source?.stream.reserve()
                 if let choice = current.choice {
-                    try choice.raise(until: until) { current.posted = true }
+                    try choice.raise(until: until) { try self.check(current); current.posted = true }
                 } else if let command {
-                    try await command.perform(deadline: until)
+                    try await command.perform(deadline: until) {
+                        try self.check(current)
+                        current.posted = true
+                    }
                 } else {
+                    current.commandStarted = true
                     let result = await self.scope.perform(action, app: name, deadline: until)
                     try self.check(current)
                     if result != "posted" {
@@ -440,16 +839,20 @@ struct PointerPlan {
     }
 
     // MARK: One immutable screenshot, one or two ordered predictions
-    func capture(_ packet: Packet, prefs: Preferences, sharing: ScreenSource?) {
+    func capture(_ packet: Packet, prefs: Preferences, sharing: ScreenSource?, visual: VisualConnection? = nil,
+                 chat: Bool = false, allowVision: Bool = true) {
         guard let id = packet["id"] as? String else { return }
-        guard job == nil else { finish(id, "rejected"); return }
+        guard job == nil, pauseKey == nil else { finish(id, "rejected"); return }
+        guard checkWaitingWindow() else { return }
         let plan: PointerPlan
-        var delay: TimeInterval = 0
         do {
-            plan = try PointerPlan(packet, prefs: prefs, probe: manual, livePage: sharing.map { $0.page != nil })
+            plan = try PointerPlan(packet, prefs: prefs, probe: manual, livePage: sharing.map { $0.page != nil }, visual: visual, chat: chat)
             guard !revoked.contains(call: plan.call, response: plan.response) else { throw Problem("cancelled") }
             if let sharing, sharing.page == nil, plan.execute {
-                if !scope.entries.isEmpty {
+                if let binding, binding.background {
+                    guard plan.step != nil, plan.controlRef != nil, plan.action == .click || plan.action.isField,
+                          scope.allowsTask(binding.entry) else { throw Problem("step") }
+                } else if scope.discover || !scope.entries.isEmpty {
                     guard let app = NSWorkspace.shared.frontmostApplication,
                           scope.entries.contains(where: { $0.matches(app) }) else { throw Problem("appScope") }
                 }
@@ -460,33 +863,36 @@ struct PointerPlan {
             }
             if let step = plan.step, step.index > 1 {
                 guard let call = plan.call, var run = pageRun,
-                      run.consume(step, call: call, response: plan.response, time: now()) else { throw Problem("step") }
+                      run.consume(step, call: call, response: plan.response, time: now(), batchRoot: packet["batchRoot"] as? String) else { throw Problem("step") }
                 pageRun = run
             } else if pageRun != nil { throw Problem("step") }
-            if let call = plan.call { delay = try budget.claim(call, at: now(), followUp: pageRun != nil) }
+            if let call = plan.call { try budget.claim(call) }
             try sharing?.validate()
         } catch {
             let code = problemCode(error)
             if code == "pageChanged" { stopSharing(Problem(code).label); return }
             reset(); finish(id, "rejected"); notice(Problem(code).label); return
         }
+        let previousControls = controlsForNextStep
+        controlsForNextStep = nil
         let expectedFront = manual?.front ?? (sharing == nil ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier)
-        retireJob()
+        retireJob(keepingWatch: plan.step != nil && watchingDesktop)
         let current = Job(id, call: plan.call, response: plan.response, plan: plan)
-        current.source = sharing; job = current
+        current.source = sharing; current.priorIndex = previousControls?.index; job = current
         current.activityTitle = plan.action.title + " · " + ActivityEvent.label(plan.target)
         if plan.action == .drag { current.activityTitle += " → " + ActivityEvent.label(plan.destination) }
         recordGoal(current); record(current, .locating)
-        let step = plan.step.map { "第 \($0.index)/\(PageRun.limit) 步 · " } ?? ""
-        let title = plan.comparison ? "同图对比中" : (plan.action == .drag ? "定位起点和终点" : "\(prefs.primaryTitle) 定位中")
-        show(step + title, plan.description, nil)
-        timeout(current, after: 18 + delay)
+        if needsGeometryRefresh, plan.step != nil {
+            fail(current, "stale", status: "stale"); return
+        }
+        let step = plan.step.map { "第 \($0.index)/\(pageRun?.limit ?? PageRun.pageLimit) 步 · " } ?? ""
+        let title = plan.comparison ? "同图对比中" : (plan.action == .drag ? "定位起点和终点" : (plan.call == nil ? "\(visual == nil ? prefs.primaryTitle : "自定义模型") 定位中" : "正在查找目标"))
+        show(step + title, plan.call == nil ? plan.description : plan.guideDescription, nil)
+        timeout(current, after: 18)
         operation = Task { [weak self] in
             guard let self else { return }
             do {
-                if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
-                try self.check(current)
-                let queries = try plan.requests.map { try Query($0, prefs: prefs) }
+                await Task.yield()
                 try self.check(current)
                 let source: ScreenSource
                 if let sharing { source = sharing }
@@ -507,11 +913,50 @@ struct PointerPlan {
                 current.front = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 if let expectedFront, current.front != expectedFront { throw Problem("stale") }
                 if plan.execute { current.desktop = Desktop() }
-                let still = try await source.capture(detail: true)
-                let base64 = try await still.jpeg(detail: true)
+                if let binding = self.binding, plan.execute, plan.step != nil, source.page == nil {
+                    let direct = try NativeTarget.supportsDirect(plan, index: current.priorIndex)
+                    if binding.background || direct {
+                        try binding.validate()
+                        current.filter = try await source.windowFilter(binding.surface)
+                        try self.check(current); try binding.validate()
+                    }
+                }
+                let still = try await source.capture(detail: true, isolated: current.filter)
                 try self.check(current); try source.validate()
                 guard current.front == NSWorkspace.shared.frontmostApplication?.processIdentifier else { throw Problem("stale") }
                 current.frame = still
+                var prediction = still
+                if let binding = self.binding, source.page == nil, plan.step != nil, let call = plan.call {
+                    try binding.validate()
+                    let match: NativeTarget.Hit?
+                    if let ref = plan.controlRef {
+                        guard let previousControls, previousControls.key == plan.step?.key else { throw Problem("stale") }
+                        match = try NativeTarget.referenced(ref, key: previousControls.key, index: previousControls.index,
+                                                            in: binding, action: plan.action, target: plan.target, viewport: still.viewport)
+                    } else {
+                        match = try await NativeTarget.find(in: binding, action: plan.action, target: plan.target, viewport: still.viewport)
+                    }
+                    if let hit = match {
+                        try self.check(current); try source.validate()
+                        current.nativeHit = hit; current.waiting = true
+                        self.send(["type": "local_point", "id": id, "callID": call, "target": plan.target,
+                                   "action": plan.action.rawValue, "x": hit.0.x, "y": hit.0.y])
+                        return
+                    }
+                    try self.check(current); try binding.validate()
+                    guard allowVision, !binding.background else { throw Problem("not_found") }
+                    let area = binding.surface.frame.intersection(still.viewport)
+                    guard !area.isNull, area.width > 4, area.height > 4 else { throw Problem("outsideWindow") }
+                    prediction = try still.cropped(to: area)
+                    current.predictionViewport = prediction.viewport
+                }
+                // An explicit reference cannot silently turn into a fresh visual guess.
+                guard plan.controlRef == nil else { throw Problem("stale") }
+                let route = plan.comparison ? nil : visual
+                let queries = try plan.requests.map { try Query($0, prefs: prefs, visual: route) }
+                let base64 = try await prediction.jpeg(detail: true)
+                try self.check(current); try source.validate(); try self.binding?.validate()
+                guard current.front == NSWorkspace.shared.frontmostApplication?.processIdentifier else { throw Problem("stale") }
                 let replies = await Query.batch(queries, jpegURL: "data:image/jpeg;base64," + base64)
                 try self.check(current); try source.validate()
                 guard replies.count == plan.models.count else { throw Problem("protocol") }
@@ -538,22 +983,46 @@ struct PointerPlan {
         } catch { fail(current, problemCode(error), status: "stale"); return }
         var marks: [Guides.Mark] = [], lines: [String] = []
         for (index, row) in rows.enumerated() {
-            let qwen = Models.vl.contains(plan.models[index])
             let drag = plan.action == .drag
-            let name = drag ? (index == 0 ? "起点" : "终点") : (qwen ? "Qwen" : "Holo")
+            let name = drag ? (index == 0 ? "起点" : "终点") : String(plan.models[index].prefix(30))
             let ms = row["ms"] as? Int ?? 0
-            if let point = Spot(row: row) {
-                marks.append(Guides.Mark(spot: point, label: "\(name)  \(ms) ms", secondary: drag ? index == 1 : qwen))
-                lines.append("\(name)  (\(point.x), \(point.y))  ·  \(ms) ms")
-            } else { lines.append("\(name)  ·  \(Problem(row["code"] as? String ?? "bad_point").label)") }
+            if let raw = Spot(row: row) {
+                let point: Spot
+                if let crop = current.predictionViewport {
+                    guard let mapped = Spot.projecting(raw.quartz(crop), in: frame.viewport),
+                          crop.contains(mapped.quartz(frame.viewport)) else { fail(current, "outsideWindow"); return }
+                    point = mapped
+                } else { point = raw }
+                guard (packet["source"] as? String == "ax") == (current.nativeHit != nil),
+                      current.nativeHit == nil || current.nativeHit?.0 == point else { fail(current, "protocol"); return }
+                let label: String
+                if plan.call == nil {
+                    label = "\(name)  \(ms) ms"
+                    lines.append("\(name)  (\(point.x), \(point.y))  ·  \(ms) ms")
+                } else {
+                    let target = Guides.targetLabel(index == 0 ? plan.target : plan.destination)
+                    label = drag ? "\(name) · \(target)" : target
+                    lines.append(label)
+                }
+                marks.append(Guides.Mark(spot: point, label: label, secondary: index == 1 && (drag || plan.comparison)))
+            } else {
+                let error = Problem(row["code"] as? String ?? "bad_point").label
+                lines.append(plan.call == nil ? "\(name)  ·  \(error)" : error)
+            }
         }
         if marks.isEmpty {
             record(current, .missing)
+            if rows.contains(where: { $0["code"] as? String == "not_found" }), refreshTarget(current, code: "not_found") { return }
             reset(); finish(current.id, "unavailable"); notice(lines.joined(separator: "\n")); return
         }
         record(current, .located)
         avoidMarks(marks, frame)
-        guard plan.execute else { preview(current, marks, frame, lines.joined(separator: "\n")); return }
+        if !plan.execute {
+            let detail = lines.joined(separator: "\n")
+            if plan.call == nil { preview(current, marks, frame, detail) }
+            else { verifyGuide(current, marks, frame, detail) }
+            return
+        }
         guard marks.count == plan.action.arity, Spot.boolean(packet["executable"]) == true else {
             fail(current, "bad_point"); return
         }
@@ -564,7 +1033,8 @@ struct PointerPlan {
                 guard self.job === current, !Task.isCancelled else { return }
                 let code = problemCode(error)
                 if plan.step == nil && ["control", "ax", "ownWindow", "blocked"].contains(code) {
-                    self.preview(current, marks, frame, Problem(code).label)
+                    if plan.call == nil { self.preview(current, marks, frame, Problem(code).label) }
+                    else { self.verifyGuide(current, marks, frame, Problem(code).label) }
                 } else { self.fail(current, code, status: "stale") }
             }
         }
@@ -575,6 +1045,27 @@ struct PointerPlan {
             avoid(frame.display.cocoaRect(area).insetBy(dx: -70, dy: -48))
         }
     }
+    // A guide is a read-only observation, never a reusable action or coordinate.
+    // Verify locally after a slow prediction; do not send another model request.
+    private func verifyGuide(_ current: Job, _ marks: [Guides.Mark], _ frame: Still, _ detail: String) {
+        guard job === current, let source = current.source, current.callID != nil else { return }
+        operation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try self.check(current)
+                guard now() - frame.taken < ClickGuard.maxPredictionAge,
+                      current.front == NSWorkspace.shared.frontmostApplication?.processIdentifier else { throw Problem("stale") }
+                let fresh = try await source.capture(detail: true)
+                try self.check(current); try source.validate()
+                guard current.front == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      now() - frame.taken < ClickGuard.maxPredictionAge,
+                      marks.allSatisfy({ frame.agrees(with: fresh, at: $0.spot) }) else { throw Problem("stale") }
+                self.preview(current, marks, fresh, detail)
+            } catch {
+                if !Task.isCancelled { self.fail(current, problemCode(error), status: "stale") }
+            }
+        }
+    }
     private func preview(_ current: Job, _ marks: [Guides.Mark], _ frame: Still, _ detail: String) {
         let compare = current.plan?.comparison == true
         record(current, .preview)
@@ -582,7 +1073,23 @@ struct PointerPlan {
         avoidMarks(marks, frame)
         guides.show(marks, on: frame.display, viewport: frame.viewport)
         show(compare ? "同图对比 · 只预览" : "只预览 · 未操作", detail, nil)
-        schedule(compare ? 10 : 6) { [weak self] in self?.reset(); self?.dismiss() }
+        let shownID = current.id
+        if current.callID != nil {
+            let front = current.front
+            operation = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+                    guard let self, self.previewID == shownID else { return }
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != front {
+                        self.dismissGuide(); return
+                    }
+                }
+            }
+        }
+        schedule(compare ? 10 : 6) { [weak self] in
+            guard let self, self.previewID == shownID else { return }
+            self.reset(); self.dismiss()
+        }
         finish(current.id, "preview_only")
     }
 
@@ -598,7 +1105,7 @@ struct PointerPlan {
             guard let binding, binding.surface == surface else { throw Problem("focus") }
             try binding.validate()
         }
-        if !scope.entries.isEmpty {
+        if scope.discover || !scope.entries.isEmpty {
             guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == surface.pid,
                   scope.entries.contains(where: { $0.matches(app) }) else { throw Problem("appScope") }
         }
@@ -623,6 +1130,31 @@ struct PointerPlan {
         let spots = marks.map { $0.spot }, points = spots.map { $0.quartz(original.viewport) }
         _ = try plan.action.path(points)
         let area = try ClickGuard.bounds(points)
+        Trace.log("target.resolved", ["id": current.id, "source": current.nativeHit == nil ? "vision" : "ax",
+                                      "viewport": NSStringFromRect(current.predictionViewport ?? original.viewport),
+                                      "window": binding.map { NSStringFromRect($0.surface.frame) } ?? "",
+                                      "quartz": points.map { [Double($0.x), Double($0.y)] }])
+        if let binding, !binding.surface.frame.contains(area) { throw Problem("outsideWindow") }
+        if current.filter != nil {
+            guard let binding, let hit = current.nativeHit, let index = current.priorIndex,
+                  let step = plan.step, step.index == pageRun?.index, scope.allowsTask(binding.entry)
+            else { throw Problem("stale") }
+            try check(current); try binding.validate(); try source.validate()
+            var ambiguous = false
+            do {
+                guard try NativeTarget.dispatch(plan, hit: hit, index: index, binding: binding, willPost: {
+                    try self.check(current)
+                    current.directAX = true; current.posted = true; source.stream.reserve()
+                }) else { throw Problem("stale") }
+                record(current, plan.action.isField ? .writing : .posted)
+            } catch {
+                guard current.posted, problemCode(error) == "partial" else { throw error }
+                ambiguous = true; record(current, .partial)
+            }
+            try await observe(current, before: original, spots: spots, ambiguous: ambiguous)
+            return
+        }
+        guard binding?.background != true else { throw Problem("not_found") }
         let surface = try desk.uncovered(area)
         try ClickGuard.checkWindow(surface, display: original.display, area: area)
         var frame = original
@@ -634,9 +1166,18 @@ struct PointerPlan {
                   spots.allSatisfy({ original.agrees(with: fresh, at: $0) }) else { throw Problem("stale") }
             frame = fresh; current.frame = fresh
         }
-        if let run = pageRun, !run.consistent(frame, spots: spots, action: plan.action) { throw Problem("step") }
+        if let run = pageRun, !run.consistent(frame, spots: spots, action: plan.action) { throw Problem("stale") }
         try ClickGuard.checkWindow(surface, display: frame.display, area: area)
         let actual = try controls(plan, on: source, surface: surface, points: points)
+        if let hit = current.nativeHit {
+            guard actual.count == 1, let control = actual.first, CFEqual(control.element, hit.element),
+                  hit.item.role == control.role, hit.item.label == control.label
+            else { throw Problem("stale") }
+        }
+        if plan.action.isField {
+            guard let control = actual.first, plan.input != nil else { throw Problem("field") }
+            current.field = control
+        }
         let until = min(frame.taken + ClickGuard.maxAge, now() + ClickGuard.maxReview, pageRun?.deadline ?? .infinity)
         guard until - now() > 1.5 else { throw Problem("stale") }
         let review = Review(spots: spots, points: points, area: area, surface: surface, controls: actual, deadline: until)
@@ -652,6 +1193,13 @@ struct PointerPlan {
             title = "确认本次任务"
             detail = "任务：\(step.goal)\n首步：\(plan.action.title) · \(plan.description)\n仅限框内 · 共至多 8 步 / 90 秒"
         } else {
+            if let binding, scope.allowsTask(binding.entry),
+               let step = plan.step, step.index == pageRun?.index, step.index > 1,
+               actual.count == 1, let control = actual.first,
+               AppScope.taskGesture(plan.action, role: control.role, label: control.label,
+                                    target: plan.target, native: current.nativeHit != nil) {
+                confirm(current, review); return
+            }
             if plan.action == .click, plan.call != nil, let control = actual.first,
                scope.allows(control, pid: surface.pid, target: plan.target) {
                 confirm(current, review); return
@@ -660,8 +1208,7 @@ struct PointerPlan {
             let labels = actual.map { "控件：" + $0.label }.joined(separator: "\n")
             let context = plan.step.map { "任务：\($0.goal) · 第 \($0.index) 步\n应用：\(binding?.focus.app.localizedName ?? "未知")\n" } ?? ""
             if let input = plan.input {
-                guard let control = actual.first, plan.action.isField else { throw Problem("field") }
-                current.field = control
+                guard current.field != nil, plan.action.isField else { throw Problem("field") }
                 detail = context + labels + "\n将写入空框：『" + input + "』\n不按回车；应用可能即时联网。"
             } else {
                 detail = context + labels + "\n" + plan.description
@@ -672,11 +1219,11 @@ struct PointerPlan {
         record(current, .review)
         show(source.page == nil ? "核对落点和控件" : "核对任务和首次落点", detail,
              Approval(title: title) { [weak self, weak current] in
-                 if let current { self?.confirm(current, review) }
+                 if let current { self?.confirm(current, review, fromPanel: true) }
              })
         timeout(current, after: until - now(), code: "reviewExpired")
     }
-    private func confirm(_ current: Job, _ review: Review) {
+    private func confirm(_ current: Job, _ review: Review, fromPanel: Bool = false) {
         guard job === current, current.reviewing, let plan = current.plan, plan.execute,
               let reference = current.frame, let source = current.source else { return }
         current.reviewing = false
@@ -690,16 +1237,20 @@ struct PointerPlan {
               (plan.step != nil && (source.page != nil || binding != nil) && pageRun?.index == plan.step?.index) else {
             fail(current, "step"); return
         }
+        if plan.call != nil {
+            watchForIntervention()
+            guard job === current, checkWaitingWindow() else { return }
+        }
         record(current, .checking)
         guides.clear(); source.stream.reserve()
-        let step = plan.step.map { "第 \($0.index)/\(PageRun.limit) 步 · " } ?? "本机复核 · "
+        let step = plan.step.map { "第 \($0.index)/\(pageRun?.limit ?? PageRun.pageLimit) 步 · " } ?? "本机复核 · "
         show(step + plan.action.title, plan.description, nil)
         timeout(current, after: min(4, review.deadline - now()))
         operation = Task { [weak self] in
             guard let self else { return }
             do {
-                // Let the review panel settle and give cancel/voice events a turn.
-                try await Task.sleep(nanoseconds: 120_000_000)
+                if fromPanel { try await Task.sleep(nanoseconds: 120_000_000) }
+                else { await Task.yield() }
                 try self.check(current)
                 try ClickGuard.checkWindow(review.surface, display: reference.display, area: review.area)
                 let before = try await source.capture(detail: true)
@@ -714,7 +1265,7 @@ struct PointerPlan {
                     guard let input = plan.input, let binding = self.binding, let field = current.field,
                           let point = review.points.first, source.page == nil else { throw Problem("field") }
                     try FieldEntry.write(input, at: point, binding: binding, search: plan.action == .search,
-                                         expected: field, deadline: until) { current.posted = true }
+                                         expected: field, deadline: until) { try self.check(current); current.posted = true }
                     self.record(current, .writing)
                     try await self.observe(current, before: before, spots: review.spots)
                     return
@@ -730,6 +1281,7 @@ struct PointerPlan {
                         guard actual == review.controls else { throw Problem("stale") }
                     }
                     try ClickGuard.checkWindow(review.surface, display: before.display, area: review.area)
+                    try self.check(current)  // AX validation may have blocked the main actor.
                 }
                 try self.check(current)
                 try await self.observe(current, before: before, spots: review.spots)
@@ -738,45 +1290,63 @@ struct PointerPlan {
     }
 
     // MARK: Post-action feedback. A posted event is not proof of success.
-    private func observe(_ current: Job, before: Still?, spots: [Spot]) async throws {
-        guard current.posted, let source = current.source else { throw Problem("feedback") }
+    private func observe(_ current: Job, before: Still?, spots: [Spot], ambiguous: Bool = false) async throws {
+        guard current.posted || current.inspecting || current.refreshing, let source = current.source else { throw Problem("feedback") }
         timeout(current, after: 4)
         record(current, .observing)
-        show("已发出 · 正在复核", current.plan?.description ?? "检查最新画面", nil)
-        let wait = max(0.36, source.stream.next - now())
-        try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        let reviewTitle = binding?.background == true ? "核对后台窗口" : "核对前台窗口"
+        let title = current.refreshing ? "未执行 · 正在重新观察" : (current.inspecting ? reviewTitle : "已发出 · 正在复核")
+        show(title, current.plan?.description ?? "检查最新画面", nil)
+        // A reserved receipt is independent of the idle uploader. Single-shot
+        // gestures don't have a stability loop, so allow a short render interval.
+        if current.step == nil { try await Task.sleep(nanoseconds: 120_000_000) }
+        else { await Task.yield() }
         try check(current)
         try binding?.validate()
-        var after = try await source.capture(detail: before != nil || current.nativeStep != nil)
+        if let binding, binding.background, current.filter == nil {
+            // Bind, resume or refresh without an action. Never change scope mid-comparison.
+            guard before == nil else { throw Problem("feedback") }
+            current.filter = try await source.windowFilter(binding.surface)
+            try check(current); try binding.validate()
+        }
+        let isolated = current.filter
+        guard !current.directAX || isolated != nil else { throw Problem("feedback") }
+        var after = try await source.capture(detail: current.refreshing || before != nil || current.nativeStep != nil, isolated: isolated)
         var observation = before?.observation(after: after, spots: spots) ?? "unknown"
+        var stableReceipt = false
         if current.step != nil {
             // Poll for a stable result, never repeat the action. Each candidate
             // must still belong to the approved AX window and capture scope.
             let limit = now() + 1.65
-            for attempt in 0..<6 {
+            for (attempt, ms) in [70, 100, 150, 210, 260, 300, 300, 300].enumerated() {
                 try check(current); try binding?.validate()
                 let samples = binding?.stableSamples(in: after.viewport) ?? []
                 let address = try current.navigation?.changedAddress()
-                try await Task.sleep(nanoseconds: 180_000_000)
+                try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
                 try check(current)
-                let settled = try await source.capture(detail: true)
+                let settled = try await source.capture(detail: true, isolated: isolated)
                 try check(current); try binding?.validate()
                 observation = "unknown"
                 let stable = spots.allSatisfy { after.agrees(with: settled, at: $0) }
                 let windowStable = !samples.isEmpty && samples.allSatisfy { after.agrees(with: settled, at: $0) }
-                if let command = current.navigation {
+                if current.refreshing {
+                    if windowStable { observation = "refreshed" }
+                } else if let command = current.navigation {
                     if let address, windowStable, try command.changedAddress() == address { observation = "navigated" }
                 } else if current.nativeStep != nil {
                     guard binding != nil else { throw Problem("focus") }
-                    if windowStable { observation = "focused" }
-                } else if let plan = current.plan, let input = plan.input {
+                    if windowStable { observation = binding?.background == true ? "background" : "focused" }
+                } else if current.directAX, let input = current.plan?.input {
+                    guard let binding, let hit = current.nativeHit else { throw Problem("field") }
+                    if stable, NativeTarget.confirms(hit, input: input, in: binding) { observation = "entered" }
+                } else if let input = current.plan?.input {
                     guard let binding, let field = current.field, let spot = spots.first else { throw Problem("field") }
                     let point = spot.quartz(settled.viewport)
                     try ClickGuard.checkWindow(binding.surface, display: settled.display, area: ClickGuard.bounds([point]))
-                    if stable, (try? FieldEntry.inspect(point, binding: binding, search: plan.action == .search,
+                    if stable, (try? FieldEntry.inspect(point, binding: binding, search: current.plan?.action == .search,
                                                        expected: field, value: input)) != nil { observation = "entered" }
                 } else if stable, let before {
-                    if let binding {
+                    if let binding, !current.directAX {
                         let points = spots.map { $0.quartz(settled.viewport) }
                         try ClickGuard.checkWindow(binding.surface, display: settled.display, area: ClickGuard.bounds(points))
                     }
@@ -784,16 +1354,47 @@ struct PointerPlan {
                     if observation == "unchanged", windowStable,
                        before.observation(after: settled, spots: samples) == "changed" { observation = "window_changed" }
                 }
+                stableReceipt = stable && windowStable
+                if ambiguous && observation != "entered" { observation = "unknown" }
                 after = settled
                 if !["unknown", "unchanged"].contains(observation) || now() >= limit { break }
                 if attempt == 0 { record(current, .settling) }
             }
+            if let run = pageRun, binding != nil, source.page == nil {
+                observation = run.feedback(observation, posted: current.posted, stable: stableReceipt,
+                                           actionable: current.plan != nil || current.navigation != nil)
+            }
         }
-        var report: Packet = ["type": "finish", "id": current.id, "status": "posted", "observation": observation]
+        var nextIndex: NativeTarget.Index?
+        if let step = current.step, let run = pageRun, step.index < run.limit, budget.available, source.page == nil,
+           let binding, !["unknown", "unchanged"].contains(observation) {
+            nextIndex = try await NativeTarget.index(in: binding, viewport: after.viewport,
+                                                     until: min(now() + 0.35, after.taken + 1.1),
+                                                     prior: current.priorIndex)
+            try check(current); try binding.validate()
+        }
+        if current.refreshing, observation != "refreshed" { throw Problem("stale") }
+        let status = current.refreshing ? "not_executed" : (current.inspecting ? "rechecked" : "posted")
+        var report: Packet = ["type": "finish", "id": current.id, "status": status, "observation": observation]
         if current.callID != nil {
             report["frame"] = try await after.jpeg(detail: false)
             try check(current); try source.validate()
             try binding?.validate()
+            if observation == "entered" {
+                // Encoding suspends. A user edit or window change invalidates the
+                // receipt for any field.
+                guard let input = current.plan?.input, let binding else { throw Problem("feedback") }
+                if current.directAX {
+                    guard let hit = current.nativeHit, NativeTarget.confirms(hit, input: input, in: binding)
+                    else { throw Problem("feedback") }
+                } else {
+                    guard let field = current.field, let spot = spots.first else { throw Problem("feedback") }
+                    let point = spot.quartz(after.viewport)
+                    try ClickGuard.checkWindow(binding.surface, display: after.display, area: ClickGuard.bounds([point]))
+                    _ = try FieldEntry.inspect(point, binding: binding, search: current.plan?.action == .search,
+                                               expected: field, value: input)
+                }
+            }
             guard now() - after.taken < 2 else { throw Problem("feedback") }
             source.stream.release(feedbackAt: now())
         }
@@ -801,36 +1402,47 @@ struct PointerPlan {
         record(current, .observation(observation))
         let summary: String
         switch observation {
+        case "refreshed": summary = "本步未执行 · 已重新观察窗口"
         case "focused": summary = "已核对前台窗口 · 请查看新画面"
-        case "entered": summary = "已核对输入 · 未按回车，请核对结果"
+        case "background": summary = "已核对后台窗口 · 未请求切换前台"
+        case "uncertain": summary = "已发出操作 · 未能核实结果，不会自动重放"
+        case "entered": summary = "已核对输入内容，未按回车"
+        case "unknown" where current.plan?.input != nil: summary = "没能核对输入结果，不会重复写入。"
         case "navigated": summary = "浏览器文档已变化 · 请核对页面"
         case "window_changed": summary = "已发出操作 · 窗口其他区域有变化"
         case "changed": summary = "已发出操作 · 落点附近有变化"
         case "unchanged": summary = "已发出操作 · 落点附近无明显变化"
-        default: summary = current.plan == nil ? "已请求应用操作，请核对结果" : "已发出操作 · 结果待核对"
+        default: summary = current.inspecting ? "未能核对窗口，任务已停止" : (current.plan == nil ? "已请求应用操作，请核对结果" : "已发出操作 · 结果待核对")
         }
         if let step = current.step {
             guard var run = pageRun, run.index == step.index else { throw Problem("step") }
-            if budget.available, let key = run.advance(observation: observation, frame: after, spots: spots, time: now()) {
-                report["nextKey"] = key; pageRun = run
+            if budget.available, let key = run.advance(observation: observation, frame: after, spots: spots, time: now(), resuming: current.resuming) {
+                if current.resuming { record(current, .resumed) }
+                report["nextKey"] = key; pageRun = run; needsGeometryRefresh = false
+                if let nextIndex {
+                    controlsForNextStep = (key, nextIndex)
+                    report["controls"] = nextIndex.rows
+                }
             }
             current.frame = nil; current.awaitingFeedback = true; current.summary = summary
             if !budget.available { current.summary += " · 本次额度已用完"; record(current, .limit) }
-            else if step.index == PageRun.limit { current.summary += " · 已达 8 步"; record(current, .limit) }
+            else if step.index == run.limit { current.summary += " · 已达 \(run.limit) 步"; record(current, .limit) }
             timeout(current, after: 4)
             send(report)
         } else {
             reset(); send(report); notice(summary)
         }
     }
-    func pageReady(_ id: String) {
+    func pageReady(_ id: String, chat: Bool = false) {
         guard let current = job, current.id == id, current.awaitingFeedback else { return }
         guard let run = pageRun, run.previous != nil, now() < run.deadline,
               run.index == current.step?.index else { cancelTask(Problem("step").label, .stopped); return }
         record(current, .waiting)
-        retireJob()
-        show("已发出 \(run.index) 步 · 核对中", run.goal, nil)
-        schedule(min(18, run.deadline - now())) { [weak self] in
+        guard checkWaitingWindow() else { return }
+        retireJob(keepingWatch: watchingDesktop)
+        show("第 \(run.index) 步 · 等待下一步", run.goal, nil)
+        let wait: TimeInterval = chat ? ChatConnection.requestTimeout + 2 : 18
+        schedule(min(wait, run.deadline - now())) { [weak self] in
             guard let self, self.pageRun != nil, self.job == nil else { return }
             self.cancelTask("等待新决策超时，已停止任务", .timeout)
         }

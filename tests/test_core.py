@@ -60,6 +60,36 @@ class NativeContract(unittest.TestCase):
 
 
 class Points(unittest.TestCase):
+    def test_grounding_contract_not_model_name(self):
+        for name in ('lab/new-vision:Q4', HOLO[0], QWEN[0]):
+            for fmt in ('structured', 'object', 'pair'):
+                e = Engine()
+                e.handle(dict(type='configure', grounding=dict(model=name, format=fmt)))
+                job, = e.handle(dict(type='probe', target='工具', click=True))
+                body, = job['requests']
+                self.assertEqual(body['model'], name)
+                self.assertEqual('structured_outputs' in body, fmt == 'structured')
+                self.assertEqual('chat_template_kwargs' in body, fmt == 'structured')
+                self.assertNotIn('format', body)
+                points, = e.handle(dict(type='answers', id=job['id'], entries=[dict(model=name, body=reply('[10, 20]'))]))
+                self.assertEqual(points['executable'], fmt == 'pair')
+                self.assertFalse(any(m['type'] == 'capture' for m in e.handle(dict(type='probe', target='设置', compare=True))))
+
+    def test_grounding_reconfigure_invalidates_pending(self):
+        e = Engine()
+        old, = e.handle(dict(type='probe', target='设置'))
+        profile = dict(model='unknown/v2', format='object')
+        self.assertEqual(e.handle(dict(type='configure', grounding=profile)), [dict(type='clear', id=old['id'])])
+        self.assertEqual(e.handle(dict(type='answers', id=old['id'], entries=[])), [])
+        for wrong in [dict(grounding=dict(profile, model='../x')), dict(grounding=dict(profile, format='magic')),
+                      dict(grounding=dict(profile, url='local')), dict(grounding=profile, comparison=[profile]*2),
+                      dict(grounding=profile, primary='holo')]:
+            with self.assertRaises(ValueError):
+                e.handle(dict(type='configure', **wrong))
+        job, = e.handle(dict(type='probe', target='设置', click=True))
+        points, = e.handle(dict(type='answers', id=job['id'], entries=[dict(model=profile['model'], body=reply('{"x":12,"y":45}'))]))
+        self.assertTrue(points['executable'])
+
     def test_official_holo_fields(self):
         for model in HOLO:
             body = request(model, '搜索', 'data:image/png;base64,AA==')
@@ -650,6 +680,27 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.remote({'error': {'code': 429, 'message': 'private text'}}),
                          [{'type': 'fault', 'code': 'http429'}])
 
+    def test_takeover_fences_late_tools_even_at_current_epoch(self):
+        commands = [dict(type='open', protocol='bidi', model='future/unknown', desktop=True, epoch=6),
+                    dict(type='remote', payload={'setupComplete': {}}, epoch=6),
+                    dict(type='remote', payload=google_tool('first'), epoch=6),
+                    dict(type='takeover', epoch=7),
+                    dict(type='answers', entries=[], id='1', epoch=6),
+                    dict(type='text', text='只解释', epoch=7),
+                    dict(type='remote', payload=google_tool('late'), epoch=7),
+                    dict(type='remote', payload=google_tool('new-id', action='point'), epoch=7)]
+        sink = io.BytesIO()
+        loop(io.BytesIO(b''.join(json.dumps(c).encode() + b'\n' for c in commands)), sink)
+        events = [json.loads(line) for line in sink.getvalue().splitlines()]
+        self.assertEqual([e['type'] for e in events[:4]], ['ready', 'wire', 'online', 'capture'])
+        self.assertEqual([e['type'] for e in events[4:]], ['clear', 'wire', 'wire', 'wire', 'wire'])
+        self.assertTrue(all(e['epoch'] == 7 for e in events[4:]))
+        self.assertEqual(events[6]['payload']['realtimeInput']['text'], '只解释')
+        for i in (5, 7, 8):
+            response, = events[i]['payload']['toolResponse']['functionResponses']
+            self.assertEqual(response['response'], {'status': 'user_in_control'})
+            self.assertEqual(response['scheduling'], 'SILENT')
+
     def test_utf8_event_stream_and_epoch(self):
         commands = [dict(type='configure', primary='holo', holo=HOLO[0], qwen=QWEN[0], epoch=76),
                     dict(type='probe', target='查找', epoch=81, compare=True),
@@ -663,7 +714,8 @@ class Sessions(unittest.TestCase):
         self.assertEqual((messages[1]['target'], messages[1]['epoch'], messages[2]['epoch']), ('查找', 81, 82))
         self.assertEqual([row['model'] for row in messages[1]['requests']], [HOLO[0], QWEN[0]])
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'Mac-only: exercise the native host launch flags')
+    # This checks the actual child flags and JSONL pipe, not the AppKit host.
+    # Run it on every supported Python platform, including Windows.
     def test_wire_isolated_subprocess(self):
         p = subprocess.run([sys.executable, '-B', '-I', '-S', '-u', str(ROOT / 'core' / 'engine.py')],
             input=(json.dumps(dict(type='probe', target='查找', epoch=81), ensure_ascii=False) + '\n').encode(),

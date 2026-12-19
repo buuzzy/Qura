@@ -35,6 +35,25 @@ private extension NSColor {
         let label: String
         var secondary = false
     }
+    static func targetLabel(_ target: String) -> String {
+        let safe = ActivityEvent.label(target)
+        guard !safe.isEmpty, safe != "（内容已隐藏）" else { return "目标位置" }
+        return safe.count > 14 ? String(safe.prefix(13)) + "…" : safe
+    }
+    static func bubble(at p: CGPoint, width: CGFloat, bounds: CGRect, secondary: Bool) -> CGRect? {
+        guard bounds.width >= 40, bounds.height >= 72 else { return nil }
+        let w = min(width, bounds.width - 8)
+        let x = max(bounds.minX + 4, min(bounds.maxX - w - 4, p.x - w / 2))
+        let gap: CGFloat = secondary ? 48 : 22
+        let above = p.y + gap, below = p.y - gap - 22
+        let y: CGFloat
+        if above + 26 <= bounds.maxY { y = above }
+        else if below >= bounds.minY + 4 { y = below }
+        else if p.y + 48 <= bounds.maxY { y = p.y + 22 }
+        else if p.y - 48 >= bounds.minY { y = p.y - 44 }
+        else { return nil }
+        return CGRect(x: x, y: y, width: w, height: 22)
+    }
     private final class Canvas: NSView {
         var marks: [Mark] = []
         override func draw(_ dirtyRect: NSRect) {
@@ -57,15 +76,10 @@ private extension NSColor {
                     .foregroundColor: tone, .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)]
                 let label = mark.label as NSString
                 let w = label.size(withAttributes: attrs).width + 16
-                let x = max(4, min(bounds.width - w - 4, p.x - w / 2))
-                let y: CGFloat
-                if p.y < 48 { y = p.y + (mark.secondary ? 48 : 22) }
-                else if p.y > bounds.maxY - 48 { y = p.y - (mark.secondary ? 70 : 44) }
-                else { y = p.y + (mark.secondary ? -44 : 22) }
-                let bubble = NSRect(x: x, y: y, width: w, height: 22)
+                guard let bubble = Guides.bubble(at: p, width: w, bounds: bounds, secondary: mark.secondary) else { continue }
                 NSColor.ink.withAlphaComponent(0.96).setFill()
                 NSBezierPath(roundedRect: bubble, xRadius: 11, yRadius: 11).fill()
-                label.draw(at: NSPoint(x: x + 8, y: y + 4), withAttributes: attrs)
+                label.draw(with: bubble.insetBy(dx: 8, dy: 3), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs, context: nil)
             }
         }
     }
@@ -141,7 +155,12 @@ private extension NSColor {
 
 struct Approval {
     let title: String
+    let remember: (() -> Void)?
+    let cancel: (() -> Void)?
     let perform: () -> Void
+    init(title: String, remember: (() -> Void)? = nil, cancel: (() -> Void)? = nil, perform: @escaping () -> Void) {
+        self.title = title; self.remember = remember; self.cancel = cancel; self.perform = perform
+    }
 }
 
 @MainActor final class Bar: NSObject {
@@ -156,9 +175,11 @@ struct Approval {
     private let extra = DragLabel(wrappingLabelWithString: "")
     private let mic = PanelButton(frame: .zero), focus = PanelButton(frame: .zero), more = PanelButton(frame: .zero)
     private let review = ReviewButton(frame: .zero)
+    private let rememberApp = ReviewButton(frame: .zero)
     private var pending = false
+    var textSession = false
     var onLive: () -> Void = {}
-    var onProbe: () -> Void = {}
+    var onSettings: () -> Void = {}
     var onCancel: () -> Void = {}
     var onMenu: (NSButton) -> Void = { _ in }
 
@@ -196,6 +217,11 @@ struct Approval {
         review.target = review; review.action = #selector(ReviewButton.releaseConsent)
         review.refusesFirstResponder = true; review.isHidden = true
         glass.addSubview(review)
+        rememberApp.title = "允许并记住应用"
+        rememberApp.toolTip = "允许这次操作，并在本次会话期间记住此应用；新任务仍需确认"
+        rememberApp.bezelStyle = .rounded; rememberApp.refusesFirstResponder = true
+        rememberApp.target = rememberApp; rememberApp.action = #selector(ReviewButton.releaseConsent)
+        rememberApp.isHidden = true; glass.addSubview(rememberApp)
         home()
     }
     private func icon(_ button: NSButton, _ symbol: String, _ hint: String) {
@@ -207,7 +233,7 @@ struct Approval {
     @objc private func aim() {
         if pending { onCancel() }
         else if glass.hot { answers.toggle() }
-        else { onProbe() }
+        else { onSettings() }
     }
     @objc private func showTimeline() { activity.toggle() }
     @objc private func menu() { onMenu(more) }
@@ -237,10 +263,15 @@ struct Approval {
         mic.contentTintColor = phase == .idle ? .ink : .systemRed
         let active = phase != .idle
         glass.hot = active
-        name.stringValue = phase == .live ? "Qura  ·  共享中" : (active ? "Qura  ·  连接中" : "Qura")
+        let liveTitle = textSession ? "Qura  ·  文字对话" : "Qura  ·  共享中"
+        name.stringValue = phase == .live ? liveTitle : (active ? "Qura  ·  连接中" : "Qura")
         sub.stringValue = subtitle
         extra.stringValue = detail
         glass.toolTip = subtitle + (detail.isEmpty ? "" : "\n" + detail)
+        rememberApp.title = consent?.cancel == nil ? "允许并记住应用" : "取消"
+        rememberApp.toolTip = consent?.cancel == nil ? "允许这次操作，并在本次会话期间记住此应用；新任务仍需确认" : "取消本次任务，不写入"
+        rememberApp.consent = consent?.cancel ?? consent?.remember
+        rememberApp.isHidden = rememberApp.consent == nil
         review.consent = consent?.perform
         review.isHidden = consent == nil
         review.title = consent?.title ?? "确认操作"
@@ -249,10 +280,12 @@ struct Approval {
         let textHeight: CGFloat = consent == nil ? 37 : Self.reviewTextHeight(detail)
         extra.frame = NSRect(x: 17, y: 65, width: 286, height: textHeight)
         extra.isHidden = detail.isEmpty
-        review.frame = NSRect(x: 145, y: extra.frame.maxY + 3, width: 162, height: 30)
-        icon(mic, active ? "stop.fill" : "mic.fill", active ? "停止共享" : "开始实时共享…")
-        icon(focus, busy ? "xmark" : (active ? "text.bubble" : "scope"),
-             busy ? "取消当前操作" : (active ? "显示或隐藏本次回答" : "定位测试"))
+        rememberApp.frame = NSRect(x: 10, y: extra.frame.maxY + 3, width: 151, height: 30)
+        review.frame = NSRect(x: 164, y: extra.frame.maxY + 3, width: 143, height: 30)
+        let stopTitle = textSession ? "结束文字会话" : "停止共享"
+        icon(mic, active ? "stop.fill" : "mic.fill", active ? stopTitle : "开始对话并共享屏幕和麦克风")
+        icon(focus, busy ? "xmark" : (active ? "text.bubble" : "gearshape"),
+             busy ? "取消当前任务" : (active ? "显示或隐藏本次回答" : "日常设置"))
         let h: CGFloat = consent != nil ? review.frame.maxY + 10 : (detail.isEmpty ? 56 : 110)
         if panel.frame.height != h {
             var rect = panel.frame

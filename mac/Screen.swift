@@ -1,6 +1,9 @@
 import AppKit
 import CoreGraphics
 import CoreVideo
+import CryptoKit
+import CoreMedia
+import CoreImage
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
@@ -40,6 +43,11 @@ struct Spot: Equatable {
     func quartz(_ rect: CGRect) -> CGPoint {
         let p = offset(rect.width, rect.height)
         return CGPoint(x: rect.minX + p.x, y: rect.minY + p.y)
+    }
+    static func projecting(_ point: CGPoint, in viewport: CGRect) -> Spot? {
+        guard !viewport.isEmpty, viewport.contains(point) else { return nil }
+        return Spot(Int(((point.x - viewport.minX) * 1000 / viewport.width).rounded()),
+                    Int(((point.y - viewport.minY) * 1000 / viewport.height).rounded()))
     }
     func cocoa(_ rect: CGRect) -> CGPoint {
         let p = offset(rect.width, rect.height)
@@ -208,7 +216,24 @@ struct Still {
 struct FrameGate {
     private var revision = 0
     private var reserved = false
+    private var lastDigest: SHA256.Digest?
+    private var lastEpoch: Int?
+    private var sentAt: TimeInterval = -.infinity
     var isReserved: Bool { reserved }
+    // Only suppress byte-identical periodic frames. Never deduplicate action feedback,
+    // the first frame after interruption, or the input to a new AV commit.
+    mutating func shouldUpload(_ token: Int, jpeg: String, epoch: Int, coalesce: Bool, at time: TimeInterval) -> Bool {
+        guard ticket(at: time) == token else { return false }
+        let digest = coalesce ? SHA256.hash(data: Data(jpeg.utf8)) : nil
+        if let digest, lastEpoch == epoch, digest == lastDigest, time >= sentAt, time - sentAt < 4 {
+            revision &+= 1
+            next = time + 1
+            return false
+        }
+        guard commit(token, at: time) else { return false }
+        lastDigest = digest; lastEpoch = epoch; sentAt = time
+        return true
+    }
     private(set) var next: TimeInterval = 0
     func ticket(at time: TimeInterval) -> Int? {
         !reserved && time >= next ? revision : nil
@@ -219,10 +244,48 @@ struct FrameGate {
         next = time + 1
         return true
     }
-    mutating func reserve() { revision &+= 1; reserved = true }
+    mutating func reserve() {
+        revision &+= 1; reserved = true
+        lastDigest = nil; lastEpoch = nil
+    }
     mutating func release(feedbackAt time: TimeInterval? = nil) {
         if let time { next = max(next, time + 1) }
         reserved = false
+    }
+}
+
+/// Bounded local feed. A full queue never becomes a backlog of encoded images.
+private final class LiveSamples: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let queue = DispatchQueue(label: "qura.live.frames", qos: .userInitiated)
+    private let lock = NSLock()
+    private var latest: CVPixelBuffer?
+    private var timestamp: CMTime = .invalid
+    private var ended = false
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    func stream(_ stream: SCStream, didStopWithError error: Error) { stop() }
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        ended = true; latest = nil
+    }
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, buffer.isValid, let pixel = buffer.imageBuffer,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
+        let pts = buffer.presentationTimeStamp
+        lock.lock(); defer { lock.unlock() }
+        guard !ended, pts.isNumeric, !timestamp.isValid || pts > timestamp else { return }
+        latest = pixel; timestamp = pts
+    }
+    private func take(after minimum: CMTime) -> CVPixelBuffer? {
+        lock.lock(); defer { lock.unlock() }
+        guard !ended, timestamp.isNumeric, timestamp >= minimum else { return nil }
+        defer { latest = nil }
+        return latest
+    }
+    func image(after minimum: CMTime) async -> CGImage? {
+        guard let pixel = take(after: minimum) else { return nil }
+        let frame = CIImage(cvPixelBuffer: pixel)
+        return context.createCGImage(frame, from: frame.extent)
     }
 }
 
@@ -232,6 +295,51 @@ struct FrameGate {
     let page: PageScope?
     var stream = FrameGate()
     private let filter: SCContentFilter
+    private var live: SCStream?
+    private var samples: LiveSamples?
+
+    func startLive() async throws {
+        try validate()
+        // Keep window-only capture and inward cropping on the original strict path.
+        guard page == nil, live == nil else { return }
+        let config = SCStreamConfiguration()
+        let (w, h) = map.size(detail: false)
+        config.width = w; config.height = h; config.scalesToFit = true
+        config.showsCursor = false; config.capturesAudio = false
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 8)
+        config.queueDepth = 3; config.pixelFormat = kCVPixelFormatType_32BGRA
+        let output = LiveSamples(), capture = SCStream(filter: filter, configuration: config, delegate: output)
+        try capture.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+        live = capture; samples = output
+        do {
+            try await capture.startCapture()
+            guard live === capture else { try? await capture.stopCapture(); throw CancellationError() }
+            try validate()
+        } catch {
+            stopLive(); throw error
+        }
+    }
+    func stopLive() {
+        samples?.stop(); samples = nil
+        if let capture = live { live = nil; capture.stopCapture(completionHandler: { _ in }) }
+    }
+    /// Only use a complete sample acquired after the caller got its ticket.
+    /// Static desktops may stop producing frames; never reuse pre-action pixels.
+    func backgroundFrame() async throws -> Still {
+        try validate()
+        guard page == nil, let samples else { return try await capture(detail: false) }
+        let minimum = CMClockGetTime(CMClockGetHostTimeClock()), start = now()
+        for _ in 0..<5 {
+            try await Task.sleep(nanoseconds: 35_000_000)
+            if let image = await samples.image(after: minimum) {
+                try validate()
+                let (w, h) = map.size(detail: false)
+                guard self.samples === samples, image.width == w, image.height == h else { throw Problem("display") }
+                return Still(image: image, display: try DisplayMap.primary(), taken: start)
+            }
+        }
+        return try await capture(detail: false)
+    }
 
     static func requestPermission() throws {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
@@ -271,7 +379,17 @@ struct FrameGate {
         let current = try DisplayMap.primary()
         guard map.sameGeometry(as: current), page == nil || current == map else { throw Problem("display") }
     }
-    func capture(detail: Bool) async throws -> Still {
+    // Keep display coordinates, but exclude occluding windows from AX feedback.
+    func windowFilter(_ surface: Surface) async throws -> SCContentFilter {
+        try validate()
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard page == nil, let display = content.displays.first(where: { $0.displayID == map.id }),
+              let window = content.windows.first(where: {
+                  $0.windowID == surface.number && $0.owningApplication?.processID == surface.pid
+              }) else { throw Problem("focus") }
+        return SCContentFilter(display: display, including: [window])
+    }
+    func capture(detail: Bool, isolated: SCContentFilter? = nil) async throws -> Still {
         try validate()
         let options = SCStreamConfiguration()
         // Downsample the selected content, not the entire display, for live video.
@@ -283,7 +401,7 @@ struct FrameGate {
         options.pixelFormat = kCVPixelFormatType_32BGRA
         let t = now()
         let image: CGImage
-        do { image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: options) }
+        do { image = try await SCScreenshotManager.captureImage(contentFilter: isolated ?? filter, configuration: options) }
         catch { throw Problem("capture") }
         try validate()
         guard image.width == options.width, image.height == options.height else { throw Problem("display") }

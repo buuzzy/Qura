@@ -28,7 +28,7 @@ case "$MODE" in
     ;;
   help|-h|--help)
     printf '%s\n' 'bash dev.sh [run|build|test|doctor|lab]' \
-      'run: 首次构建或复用同一路径的应用并打开；仅修改 core/ 时选菜单「重载核心」。' \
+      'run: 首次构建或复用同一路径的应用并打开；仅修改 core/ 时按住 Option 打开更多，选「开发者工具 → 重载核心」。' \
       'build: 仅在本机原生源码或签名选项变动时构建；改动前先退出正在运行的 Qura。' \
       'test: 离线 Python 测试；Apple Silicon 上同时编译原生代码并执行离线自测。' \
       'doctor: 检查环境，不读密钥、不申请系统权限。' \
@@ -96,8 +96,8 @@ for f in "$ROOT"/mac/*.swift; do
   if [ "${f##*/}" != main.swift ]; then SOURCES+=("$f"); fi
 done
 FLAGS=(-parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 -sdk "$SDK" -module-cache-path "$OUT/modules"
-       -framework AppKit -framework AVFoundation -framework ApplicationServices -framework Carbon -framework CoreGraphics
-       -framework CoreText -framework CoreVideo -framework ImageIO -framework ScreenCaptureKit -framework Security -framework UniformTypeIdentifiers)
+       -framework AppKit -framework AVFoundation -framework AVKit -framework CryptoKit -framework CoreMedia -framework CoreImage -framework ApplicationServices -framework Carbon -framework CoreGraphics
+       -framework CoreText -framework CoreVideo -framework ImageIO -framework ScreenCaptureKit -framework Security -framework ServiceManagement -framework UniformTypeIdentifiers)
 /usr/bin/plutil -lint "$ROOT/mac/Info.plist"
 if [ "$MODE" = test ]; then
   "$SWIFTC" "${FLAGS[@]}" -typecheck "${SOURCES[@]}" "$ROOT/mac/main.swift"
