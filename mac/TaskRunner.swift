@@ -85,6 +85,11 @@ import Foundation
         let started = now()
         focusGained = false; noopSatisfied = false; visualOnly = false
         let before = await readable(limit: 3000)
+        // Full diagnostics: keep what the host saw on both sides of the action.
+        await shot(source, "before-" + command.verb)
+        Trace.detail("op.before", ["verb": command.verb, "arg": command.arg,
+                                   "destination": command.destination, "target": target,
+                                   "app": before.app, "window": before.window, "digest": before.digest])
         var outcome = ""
         var ok = true
         if command.verb == "inspect" {
@@ -144,9 +149,21 @@ import Foundation
         focusGained = false; noopSatisfied = false; visualOnly = false
         Trace.log("op.settle", ["verb": command.verb, "ok": ok, "obs": observation,
                                 "ms": millis(started), "outcome": String(outcome.prefix(80))])
+        await shot(source, "after-" + command.verb)
+        Trace.detail("op.settle", ["verb": command.verb, "arg": command.arg, "ok": ok, "obs": observation,
+                                   "ms": millis(started), "outcome": outcome,
+                                   "app": settled.app, "window": settled.window, "digest": settled.digest])
         record(command, ok: ok, outcome: outcome)
         return ActResult(ok: ok, outcome: outcome, digest: settled.digest,
                          app: settled.app, window: settled.window, observation: observation)
+    }
+
+    /// Full diagnostics only: save the frame the host is reasoning about.
+    private func shot(_ source: ScreenSource, _ label: String) async {
+        guard Trace.full else { return }
+        guard let still = try? await source.capture(detail: false),
+              let jpeg = try? await still.jpeg(detail: false) else { return }
+        if let file = Trace.shot(jpeg, label) { Trace.detail("op.shot", ["file": file, "label": label]) }
     }
 
     private func record(_ command: Command, ok: Bool, outcome: String) {
@@ -205,14 +222,19 @@ import Foundation
             jpeg = try? await shot.jpeg(detail: false)
         }
         Trace.log("think.shot", ["attached": jpeg != nil])
+        Trace.detail("think.context", ["question": question, "app": info.app, "window": info.window,
+                                       "digest": info.digest, "recent": opRecent,
+                                       "shot": jpeg.flatMap { Trace.shot($0, "think") } ?? ""])
         do {
             let advice = try await planner.advise(context: lines.joined(separator: "\n"), jpeg: jpeg)
             Trace.log("think.done", ["ms": millis(started), "chars": advice.count])
+            Trace.detail("think.done", ["ms": millis(started), "advice": advice])
             return (true, advice)
         } catch is CancellationError {
             return (false, "")
         } catch {
             Trace.log("think.failed", ["ms": millis(started), "why": problemCode(error)])
+            Trace.detail("think.failed", ["ms": millis(started), "why": problemCode(error)])
             return (false, "")
         }
     }
@@ -613,10 +635,15 @@ import Foundation
                 let point = hit.spot.quartz(still.viewport)
                 Trace.log("op.locate", ["target": String(target.prefix(40)), "source": "ax",
                                         "point": "\(Int(point.x)),\(Int(point.y))"])
+                Trace.detail("op.locate", ["target": target, "nth": nth ?? 0, "source": "ax",
+                                           "role": hit.item.role, "label": hit.item.label,
+                                           "point": "\(Int(point.x)),\(Int(point.y))",
+                                           "viewport": NSStringFromRect(still.viewport)])
                 return point
             }
         } catch {
             let code = problemCode(error)
+            Trace.detail("op.locate", ["target": target, "nth": nth ?? 0, "source": "ax", "error": code])
             if code == "sensitive" { throw Failure(message: "目标被安全策略禁止") }
             if code == "ambiguousControl" { throw Failure(message: "目标「\(target)」不唯一，请写得更明确或传 nth") }
         }
@@ -624,6 +651,10 @@ import Foundation
         let point = try await ground(target, jpeg: jpeg, prefs: prefs)
         Trace.log("op.locate", ["target": String(target.prefix(40)), "source": "grounding",
                                 "point": "\(Int(point.x)),\(Int(point.y))"])
+        Trace.detail("op.locate", ["target": target, "nth": nth ?? 0, "source": "grounding",
+                                   "point": "\(Int(point.x)),\(Int(point.y))",
+                                   "viewport": NSStringFromRect(still.viewport),
+                                   "shot": Trace.shot(jpeg, "grounding") ?? ""])
         try binding.validate()
         return point
     }

@@ -16,13 +16,13 @@ from time import monotonic
 if __package__:
     from .compatible import ChatCodec
     from .ground import Grounding, InvalidPoint, parse, request, target_text
-    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from .realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event, _full
 else:
     # The host starts Python in isolated mode (-I) and does not rely on the cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from compatible import ChatCodec
     from ground import Grounding, InvalidPoint, parse, request, target_text
-    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event
+    from realtime import APP_ACTIONS, DESKTOP_STEPS, FIELD_ACTIONS, FOCUS_ACTIONS, GESTURES, KEY_COMBOS, LIVE_ACTIONS, MAX_STEPS, NAV_ACTIONS, TOOLS, Codec, event, _full
 
 if __package__:
     from . import studio
@@ -360,6 +360,7 @@ class Engine:
 
     def reply(self, call, status, resume=True, details=None):
         if call and self.codec:
+            _full('core.reply', name=call[1], id=call[0], status=status, resume=resume, details=details)
             return self.codec.result(*call, status=status, resume=resume, details=details)
         return []
 
@@ -656,6 +657,8 @@ class Engine:
 
     def tool(self, info):
         name, uid, args = info['name'], info['id'], info['args']
+        _full('core.tool_call', name=name, id=uid, args=args, turn=getattr(self.codec, 'turn', None),
+              response=getattr(self.codec, 'response_id', None), in_control=self.user_in_control)
         if not isinstance(uid, str) or not uid.strip() or len(uid) > 256 or not uid.isprintable():
             return self.reject()
         if uid in self.recent:
@@ -854,6 +857,8 @@ class Engine:
             chain = self.think_call is None and not self.pending and not self.page_task
             for m in tools:
                 uid, name = m['id'], m['name']
+                _full('core.tool_call', name=name, id=uid, args=m.get('args'), chain=True,
+                      turn=getattr(self.codec, 'turn', None), queued=len(self.live_queue))
                 if (not isinstance(uid, str) or not uid.strip() or len(uid) > 256 or not uid.isprintable()
                         or name not in TOOLS):
                     out += self.reject()
@@ -1148,10 +1153,24 @@ class Engine:
         return out + self.reply(job.call, status, status in ('posted', 'rechecked', 'not_executed', 'preview_only', 'unavailable'), details)
 
     def handle(self, e: dict) -> list[dict]:
+        # Full diagnostics: every host event and what the core answered, so a
+        # stalled or misreported run can be replayed from the log alone.
+        # Diagnostics must never break the protocol, so it is fully guarded.
+        traced = e.get('type') not in ('mic', 'frame', 'remote')
+        if traced:
+            try:
+                _full('host.event', kind=e.get('type'), payload=e)
+            except Exception:
+                pass
         # Keep the host cancellation surface live from local success until
         # the final decision. End only the chain that owned the previous job.
         prior = self.work if self.track_resources else None
         out = self._handle(e)
+        if traced:
+            try:
+                _full('core.events', kind=e.get('type'), out=out)
+            except Exception:
+                pass
         # A terminal HTTP turn cannot deliver another decision. In particular,
         # do not keep a watch alive after rejecting an invalid continuation.
         if not self.pending and any(m['type'] == 'chat_receipt' for m in out):
@@ -1241,6 +1260,7 @@ class Engine:
                 advice = e.get('advice') if isinstance(e.get('advice'), str) else ''
                 details = (dict(status='done', advice=advice[:1500]) if ok and advice.strip()
                            else dict(status='unavailable', advice=''))
+                _full('host.think_result', id=e.get('id'), ok=ok, advice=advice)
                 return self.reply(call, 'posted' if ok and advice.strip() else 'unavailable', True, details)
             if kind == 'op_result':
                 call = self.live_call
@@ -1254,6 +1274,9 @@ class Engine:
                                screen=str(e.get('digest') or '')[:3400],
                                app=str(e.get('app') or '')[:60],
                                window=str(e.get('window') or '')[:120])
+                _full('host.op_result', id=e.get('id'), status=status, observation=observation,
+                      outcome=e.get('outcome'), digest=e.get('digest'), app=e.get('app'),
+                      window=e.get('window'), sent=details)
                 return self.reply(call, status, True, details)
             if kind == 'task_done':
                 if not isinstance(e.get('id'), str) or e.get('id') != self.voice_task:

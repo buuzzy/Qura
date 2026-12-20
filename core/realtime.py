@@ -240,6 +240,22 @@ def _diag(event, **fields):
         pass
 
 
+def _full(event, /, **fields):
+    """Full diagnostics: untruncated model text and arguments, written into the
+    host's session directory. Inactive unless the host passed QURA_DIAG_DIR.
+    The event name is positional-only so a field may also be called `event`."""
+    try:
+        import os
+        import time
+        directory = os.environ.get('QURA_DIAG_DIR')
+        if not directory or not os.path.isdir(directory):
+            return
+        with open(os.path.join(directory, 'core.jsonl'), 'a', encoding='utf-8') as fh:
+            fh.write(json.dumps({'ts': time.time(), 'event': event, **fields}, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
 class Codec:
     def __init__(self, model: str, page: bool = False, desktop: bool = False, *, protocol=None):
         if page and desktop:
@@ -301,6 +317,8 @@ class Codec:
 
     def setup(self) -> dict:
         self.setup_sent = True
+        _full('core.setup', model=self.model, protocol='bidi' if self.gemini else 'omni',
+              page=self.page, desktop=self.desktop, prompt=self.prompt)
         if self.gemini:
             return wire({'setup': {
                 'model': 'models/' + self.model,
@@ -380,6 +398,7 @@ class Codec:
     def text(self, text: str) -> list[dict]:
         if not self.ready:
             return []
+        _full('core.text', text=text)
         if self.gemini:
             self.turn += 1
             self.await_new_speech = self.waiting_for_turn = self.in_turn = False
@@ -411,6 +430,8 @@ class Codec:
                   scheduling=reply['scheduling'], next_key='next_key' in result,
                   observation=result.get('observation', ''), controls=len(result.get('controls') or []),
                   keys=sorted(result.keys()), held=held)
+            _full('core.tool_result', name=name, id=call_id, status=status, resume=resume, held=held,
+                  response=result)
             if held:
                 self.held_tool.append(packet)
                 return []
@@ -503,6 +524,18 @@ class Codec:
                           ('S', self.speaking), ('W', self.waiting_for_turn),
                           ('A', self.await_new_speech), ('I', self.in_turn),
                           ('V', self.voice_events))))
+                _full('model.in',
+                      keys=sorted(data.keys()),
+                      activity=(data.get('voiceActivity') or {}).get('type', ''),
+                      turn=sc.get('turnComplete'),
+                      status=sc.get('interactionStatus', ''),
+                      interrupted=sc.get('interrupted'),
+                      calls=[{'name': c.get('name'), 'id': c.get('id'), 'args': c.get('args')}
+                             for c in (data.get('toolCall') or {}).get('functionCalls', [])],
+                      cancelled=(data.get('toolCallCancellation') or {}).get('ids', []),
+                      text=[p.get('text') for p in parts if p.get('text')],
+                      thought=[p.get('text') for p in parts if p.get('text') and p.get('thought')],
+                      transcription=(sc.get('outputTranscription') or {}).get('text', ''))
         except Exception:
             pass
         cancelled = data.get('toolCallCancellation', {}).get('ids', [])

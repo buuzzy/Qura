@@ -60,6 +60,7 @@ import AppKit
     private var opLastDigest = ""
     private var takeoverWatch: Any?
     private var lastOpTick: TimeInterval = 0
+    private var lastShot: TimeInterval = 0
     private var nudgeStreak = 0
     private var operatorStep = 0
     private var chat: ChatConnection?
@@ -98,6 +99,11 @@ import AppKit
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Trace.log("app.launch", ["trace": Trace.enabled])
+        Trace.begin(["trace": Trace.enabled, "full": Trace.full,
+                     "session": Trace.session?.lastPathComponent ?? "",
+                     "live": prefs.live, "protocol": prefs.liveProtocol.rawValue,
+                     "primary": prefs.primaryModel, "region": prefs.region,
+                     "allowClick": prefs.allowClick, "sound": prefs.sound])
         bar.onLive = { [weak self] in
             Trace.log("user.action", ["name": "mic"])
             self?.toggleLive()
@@ -532,6 +538,11 @@ import AppKit
                    detail: "第 \(operatorStep) 步 · " + actionLabel(next.action, next.target, next.command.arg), busy: true)
         Trace.log("op.request", ["id": next.id, "action": next.action, "arg": String(next.command.arg.prefix(80)),
                                  "queued": opQueue.count])
+        Trace.detail("op.request", ["id": next.id, "action": next.action, "target": next.target,
+                                    "arg": next.command.arg, "destination": next.command.destination,
+                                    "value": next.command.value.isNaN ? "" : String(next.command.value),
+                                    "ms": next.command.ms, "nth": next.nth ?? 0,
+                                    "step": operatorStep, "queued": opQueue.count])
         let prefs = self.prefs
         let runner = self.runner
         operatorWork?.cancel()
@@ -555,6 +566,11 @@ import AppKit
         Trace.log("op.result", ["id": done.id, "ok": result.ok, "obs": result.observation,
                                 "outcome": String(result.outcome.prefix(100)), "digest": result.digest.count,
                                 "queued": opQueue.count])
+        Trace.detail("op.result", ["id": done.id, "action": done.action, "target": done.target,
+                                   "arg": done.command.arg, "destination": done.command.destination,
+                                   "ok": result.ok, "obs": result.observation, "outcome": result.outcome,
+                                   "app": result.app, "window": result.window,
+                                   "digest": result.digest, "queued": opQueue.count])
         send(["type": "op_result", "id": done.id, "status": result.ok ? "posted" : "not_executed",
               "observation": result.observation, "outcome": String(result.outcome.prefix(240)),
               "digest": screen, "app": result.app, "window": result.window])
@@ -619,6 +635,7 @@ import AppKit
         self.bar.render(.live, "正在思考", detail: "请教决策顾问：" + String(question.prefix(36)), busy: true)
         let prefs = self.prefs
         Trace.log("think.request", ["id": id, "q": String(question.prefix(120))])
+        Trace.detail("think.request", ["id": id, "q": question])
         operatorWork?.cancel()
         operatorWork = Task { [weak self] in
             guard let self else { return }
@@ -631,6 +648,7 @@ import AppKit
                             busy: true)
             Trace.log("think.result", ["id": id, "ok": result.ok, "chars": result.advice.count,
                                         "advice": String(result.advice.prefix(140))])
+            Trace.detail("think.result", ["id": id, "ok": result.ok, "advice": result.advice])
             self.send(["type": "think_result", "id": id, "ok": result.ok,
                        "advice": String(result.advice.prefix(1500))])
         }
@@ -642,6 +660,8 @@ import AppKit
             // The last real step did not take effect, so a completion claim would
             // be a false report. Keep the task open and make the model re-check.
             Trace.log("task.finish_blocked", ["reason": doubt, "summary": String(summary.prefix(80))])
+            Trace.detail("task.finish_blocked", ["reason": doubt, "summary": summary,
+                                                  "steps": operatorStep, "screen": opLastDigest])
             touchOperator()
             bar.render(.live, "正在执行任务", detail: "完成声明被本机驳回：" + String(doubt.prefix(40)), busy: true)
             send(["type": "text", "text": "不能报告完成：" + doubt
@@ -649,6 +669,9 @@ import AppKit
             return
         }
         let lastScreen = String(opLastDigest.suffix(260))
+        Trace.detail("task.done", ["id": packet["id"] ?? "", "status": status, "summary": summary,
+                                   "steps": operatorStep, "screen": opLastDigest,
+                                   "baseline": opBaseline, "doubt": opDoubt ?? ""])
         resetOperator(cancelled: false)
         Trace.log("task.done", ["id": packet["id"] ?? "", "status": status, "summary": String(summary.prefix(80)),
                                 "screen": lastScreen])
@@ -853,6 +876,11 @@ import AppKit
         Trace.log("session.start", ["mode": mode, "model": prefs.live,
                                      "apps": scope.entries.map { $0.url.lastPathComponent },
                                      "quick": scope.quick, "closeTabs": scope.closeTabs])
+        Trace.detail("session.start", ["mode": mode, "model": prefs.live, "protocol": prefs.liveProtocol.rawValue,
+                                       "primary": prefs.primaryModel, "allowClick": prefs.allowClick,
+                                       "apps": scope.entries.map { $0.url.lastPathComponent },
+                                       "quick": scope.quick, "closeTabs": scope.closeTabs,
+                                       "page": page != nil])
         do {
             if page == nil && consented != prefs {
                 let prior = epoch
@@ -950,6 +978,14 @@ import AppKit
                         self.lastFrame = now()
                         Trace.log("frame.upload", ["bytes": data.count, "busy": self.locator.busy,
                                                    "coalesce": reduce])
+                        // Full diagnostics keeps a throttled sample of what the
+                        // model actually saw, without storing every frame.
+                        if Trace.full, now() - self.lastShot >= 1.0 {
+                            self.lastShot = now()
+                            if let file = Trace.shot(data, "frame") {
+                                Trace.detail("frame.shot", ["file": file, "bytes": data.count])
+                            }
+                        }
                         self.send(["type": "frame", "data": data])
                     }
                 }

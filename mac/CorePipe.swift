@@ -26,7 +26,11 @@ import Foundation
         let child = Process(), stdinPipe = Pipe(), stdoutPipe = Pipe()
         child.executableURL = URL(fileURLWithPath: python)
         child.arguments = ["-B", "-I", "-S", "-u", file.path]
-        child.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        var environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        // Full diagnostics: the core writes its own untruncated model records
+        // next to the host's, in the same session directory.
+        if let session = Trace.session { environment["QURA_DIAG_DIR"] = session.path }
+        child.environment = environment
         child.standardInput = stdinPipe
         child.standardOutput = stdoutPipe
         child.standardError = FileHandle.nullDevice
