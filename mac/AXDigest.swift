@@ -33,7 +33,11 @@ import ApplicationServices
             guard let role = Access.read(node, "AXRole") as? String else { continue }
             if role == "AXSecureTextField" || Access.read(node, "AXProtectedContent") as? Bool == true { continue }
             if let line = describe(node, role: role) {
-                if lines.last != line, line.count + total + 1 <= limit {
+                // Static text is de-duplicated when it repeats verbatim, but
+                // every control is listed: two identical tiles or two buttons
+                // with the same label are real, separately clickable targets.
+                let repeated = lines.last == line
+                if line.count + total + 1 <= limit, !repeated || isControlLine(line) {
                     lines.append(line)
                     total += line.count + 1
                 }
@@ -87,6 +91,12 @@ import ApplicationServices
         for line in removed { out.append("- " + line) }
         out.append("（当前可读文本共 \(now.count) 行）")
         return out.joined(separator: "\n")
+    }
+
+    private static func isControlLine(_ line: String) -> Bool {
+        guard line.hasPrefix("["), let end = line.firstIndex(of: "]") else { return false }
+        let tag = line[line.index(after: line.startIndex)..<end]
+        return !tag.hasPrefix("文本") && !tag.hasPrefix("输入框")
     }
 
     private static func clean(_ raw: String?) -> String {

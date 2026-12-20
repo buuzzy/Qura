@@ -37,6 +37,7 @@ import AppKit
         let id: String
         let action: String
         let target: String
+        let nth: Int?
         let command: Command
     }
     private var liveCall: String?
@@ -477,7 +478,9 @@ import AppKit
             return
         }
         let hint = action == "type" ? target : ""
-        opQueue.append(PendingAct(id: id, action: action, target: hint, command: Command(verb: verb, arg: arg)))
+        let nth = action == "click" || action == "double_click" ? packet["nth"] as? Int : nil
+        opQueue.append(PendingAct(id: id, action: action, target: hint, nth: nth,
+                                  command: Command(verb: verb, arg: arg)))
         touchOperator()
         pumpOperator()
     }
@@ -496,7 +499,8 @@ import AppKit
         let runner = self.runner
         operatorWork?.cancel()
         operatorWork = Task { [weak self] in
-            let result = await runner.act(next.command, target: next.target, source: source, prefs: prefs)
+            let result = await runner.act(next.command, target: next.target, source: source, prefs: prefs,
+                                          nth: next.nth)
             guard let self, !Task.isCancelled, self.liveCall == next.id, self.phase == .live else { return }
             self.finishedOperatorStep(next, result)
         }
@@ -580,10 +584,12 @@ import AppKit
         }
     }
     private func operatorDone(_ packet: Packet) {
+        let lastScreen = String(opLastDigest.suffix(260))
         resetOperator(cancelled: false)
         let status = packet["status"] as? String ?? "completed"
         let summary = packet["summary"] as? String ?? ""
-        Trace.log("task.done", ["id": packet["id"] ?? "", "status": status, "summary": String(summary.prefix(80))])
+        Trace.log("task.done", ["id": packet["id"] ?? "", "status": status, "summary": String(summary.prefix(80)),
+                                "screen": lastScreen])
         guard phase == .live else { return }
         message(status == "completed" ? "任务完成：" + summary : "任务未完成：" + summary, duration: 6)
     }

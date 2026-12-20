@@ -15,12 +15,12 @@ import ApplicationServices
     private static func key(_ value: String) -> String {
         value.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespaces).lowercased()
     }
-    static func resolve(_ items: [Item], target: String, action: PointerAction) throws -> Int? {
+    static func resolve(_ items: [Item], target: String, action: PointerAction, nth: Int? = nil) throws -> Int? {
         let wanted = key(target)
         guard !wanted.isEmpty, ClickGuard.eligible(target) else { throw Problem("sensitive") }
         let genericSearch = ["搜索框", "搜索栏", "查找框", "搜索", "search", "search field", "search box"].contains(wanted)
         let genericArea = ["正文", "文档正文", "编辑区", "文本区", "text area"].contains(wanted)
-        var match: Int?
+        var matched: [Int] = []
         for (index, item) in items.enumerated() {
             let label = key(item.label)
             let matches: Bool
@@ -36,11 +36,15 @@ import ApplicationServices
             default: continue
             }
             guard matches else { continue }
-            guard match == nil else { throw Problem("ambiguousControl") }
             guard !label.isEmpty, ClickGuard.eligible(item.label), item.label.count <= 48 else { throw Problem("control") }
-            match = index
+            matched.append(index)
         }
-        return match
+        if matched.count <= 1 { return matched.first }
+        // Several controls share the same label. The model may pick a specific
+        // occurrence (1-based, readable-text order) when identical labels are
+        // not interchangeable; otherwise the choice stays ambiguous.
+        guard let nth, (1...matched.count).contains(nth) else { throw Problem("ambiguousControl") }
+        return matched[nth - 1]
     }
     typealias Hit = (spot: Spot, element: AXUIElement, item: Item)
     fileprivate struct Entry {
@@ -243,11 +247,12 @@ import ApplicationServices
               fresh.item == hit.item, let value = Access.read(hit.element, "AXValue") as? String else { return false }
         return value.utf8.elementsEqual(input.utf8)
     }
-    static func find(in binding: DesktopFocus, action: PointerAction, target: String, viewport: CGRect) async throws -> Hit? {
+    static func find(in binding: DesktopFocus, action: PointerAction, target: String, viewport: CGRect,
+                     nth: Int? = nil) async throws -> Hit? {
         guard action.isField || action == .click || action == .hover else { return nil }
         let end = now() + 0.65
         guard let table = try await scan(in: binding, action: action, viewport: viewport, until: end),
-              let slot = try resolve(table.map(\.item), target: target, action: action), now() < end else { return nil }
+              let slot = try resolve(table.map(\.item), target: target, action: action, nth: nth), now() < end else { return nil }
         return try recheck(table[slot], in: binding, action: action, viewport: viewport)
     }
     private static func recheck(_ hit: Entry, in binding: DesktopFocus, action: PointerAction, viewport: CGRect) throws -> Hit {

@@ -66,7 +66,8 @@ import Foundation
     /// screen, wait for the window's readable text to settle, then return the
     /// fresh text so the live model can decide its next action from what is
     /// actually on screen. Never throws: failures come back as data.
-    func act(_ command: Command, target: String, source: ScreenSource, prefs: Preferences) async -> ActResult {
+    func act(_ command: Command, target: String, source: ScreenSource, prefs: Preferences,
+             nth: Int? = nil) async -> ActResult {
         let started = now()
         let before = await readable(limit: 3000)
         var outcome = ""
@@ -99,7 +100,7 @@ import Foundation
             if command.verb == "type" {
                 outcome = try await type(command.arg, target: target, source: source)
             } else {
-                outcome = try await execute(command, source: source, prefs: prefs)
+                outcome = try await execute(command, source: source, prefs: prefs, nth: nth)
             }
         } catch is CancellationError {
             return ActResult(ok: false, outcome: "已取消", digest: "", app: "", window: "", observation: "failed")
@@ -400,7 +401,8 @@ import Foundation
 
     // MARK: Primitives
 
-    private func execute(_ command: Command, source: ScreenSource, prefs: Preferences) async throws -> String {
+    private func execute(_ command: Command, source: ScreenSource, prefs: Preferences,
+                         nth: Int? = nil) async throws -> String {
         switch command.verb {
         case "wait":
             try await Task.sleep(nanoseconds: 500_000_000)
@@ -412,7 +414,8 @@ import Foundation
         case "press":
             return try await press(command.arg)
         case "click", "double_click":
-            return try await click(command.arg, double: command.verb == "double_click", source: source, prefs: prefs)
+            return try await click(command.arg, double: command.verb == "double_click", nth: nth,
+                                    source: source, prefs: prefs)
         case "type":
             return try await type(command.arg, source: source)
         default:
@@ -524,7 +527,8 @@ import Foundation
         return "已按键 \(keys)"
     }
 
-    private func click(_ raw: String, double: Bool, source: ScreenSource, prefs: Preferences) async throws -> String {
+    private func click(_ raw: String, double: Bool, nth: Int? = nil,
+                       source: ScreenSource, prefs: Preferences) async throws -> String {
         let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { throw Failure(message: "click 需要目标描述") }
         var binding = try await ensureBinding()
@@ -534,7 +538,8 @@ import Foundation
         let still = try await source.capture(detail: false)
         try binding.validate()
         do {
-            if let hit = try await NativeTarget.find(in: binding, action: .click, target: target, viewport: still.viewport) {
+            if let hit = try await NativeTarget.find(in: binding, action: .click, target: target,
+                                                      viewport: still.viewport, nth: nth) {
                 let point = hit.spot.quartz(still.viewport)
                 try await postMouse(double ? .doubleClick : .click, at: point, binding: binding)
                 if let fresh = await follow(binding, seconds: 1.8) { runBinding = fresh; binding = fresh }

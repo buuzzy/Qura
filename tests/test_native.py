@@ -568,6 +568,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(tools['desktop_act']['parameters']['properties']['action']['enum'],
                          ['click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect'])
         self.assertIn('confirmed', tools['desktop_act']['parameters']['properties'])
+        self.assertIn('nth', tools['desktop_act']['parameters']['properties'])
         setup = self.e.handle(dict(type='open', model=GEMINI[0], desktop=True))[0]['payload']
         prompt = setup['setup']['systemInstruction']['parts'][0]['text']
         self.assertIn('desktop_act', prompt)
@@ -575,6 +576,7 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('status=confirm', prompt)
         self.assertIn('confirmed=true', prompt)
         self.assertIn('多个 desktop_act', prompt)
+        self.assertIn('nth', prompt)
         self.assertNotIn('调用一次 task', prompt)
         legacy = {t['function']['name']: t['function'] for t in realtime.functions(False, desktop=True)}
         self.assertIn('click', legacy['locate_target']['parameters']['properties']['action']['enum'])
@@ -640,6 +642,20 @@ class DesktopTests(unittest.TestCase):
         # Menu paths with sensitive items follow the same gate.
         menu = self.step('s3', name='desktop_act', action='menu', menu='文件>删除')
         self.assertFalse(any(e['type'] == 'live_act' for e in menu))
+
+    def test_live_operator_nth_disambiguates_duplicates(self):
+        events = self.step('n1', name='desktop_act', action='click', target='八万', nth=2)
+        act, = [e for e in events if e['type'] == 'live_act']
+        self.assertEqual((act['target'], act['nth']), ('八万', 2))
+        self.e.handle(dict(type='op_result', id='n1', status='posted', observation='changed', outcome='已点击控件 八万'))
+        for i, kwargs in enumerate([dict(action='click', target='八万', nth=0),
+                                    dict(action='click', target='八万', nth=21),
+                                    dict(action='click', target='八万', nth=True),
+                                    dict(action='wait', nth=1),
+                                    dict(action='type', target='正文', text='甲', nth=1)]):
+            out = self.step('nb%d' % i, name='desktop_act', **kwargs)
+            self.assertFalse(any(e['type'] == 'live_act' for e in out), kwargs)
+            self.assertIsNone(self.e.live_call)
 
     def test_live_operator_inspect_is_readonly(self):
         events = self.step('i1', name='desktop_act', action='inspect')

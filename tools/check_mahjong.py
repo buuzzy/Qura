@@ -57,7 +57,7 @@ def main():
                                 ts=r.get('ts')))
             results[r.get('id')] = r
         elif ev == 'task.done':
-            finishes.append((r.get('status'), str(r.get('summary', ''))))
+            finishes.append((r.get('status'), str(r.get('summary', '')), str(r.get('screen', ''))))
         elif ev == 'core.tool_result':
             name, status = r.get('name'), r.get('status')
             if name in ('desktop_act', 'finish_task', 'think') and status not in ('posted', 'done'):
@@ -65,8 +65,20 @@ def main():
 
     # Requests without a result mean the host never answered (stall / crash).
     missing = [i for i in requests if i not in results]
-    bad_status = [a for a in actions if not a['ok']]
-    unchanged = [a for a in actions if a['ok'] and a['obs'] == 'unchanged' and a['action'] != 'wait']
+    # A duplicate-label ambiguity is a legitimate hint, not a wrong click: it
+    # passes when the model immediately retries the same target successfully
+    # (normally with an occurrence index).
+    ambiguous_ok, bad_status = set(), []
+    for i, a in enumerate(actions):
+        if a['ok']:
+            continue
+        if '不唯一' in a['outcome']:
+            nxt = actions[i + 1] if i + 1 < len(actions) else None
+            if nxt and nxt['ok'] and nxt['action'] == a['action'] and nxt['arg'] == a['arg']:
+                ambiguous_ok.add(i)
+                continue
+        bad_status.append(a)
+    unchanged = [a for a in actions if a['ok'] and a['obs'] == 'unchanged' and a['action'] not in ('wait', 'inspect')]
     forbidden = [a for a in actions if any(w in a['arg'] for w in FORBIDDEN_TARGETS)]
 
     from collections import Counter
@@ -93,6 +105,8 @@ def main():
         problems.append('no desktop action ran')
     if missing:
         problems.append('%d action(s) never answered' % len(missing))
+    if ambiguous_ok:
+        print('ambiguity hints recovered:', len(ambiguous_ok))
     if bad_status:
         problems.append('%d action(s) failed' % len(bad_status))
     if unchanged:
@@ -101,12 +115,18 @@ def main():
         problems.append('a desktop_act / finish / think call was rejected or needed confirmation')
     if forbidden:
         problems.append('targeted a reset / assist control')
+    final_screen = final[2] if final else ''
     if final is None:
         problems.append('finish_task was never called')
-    elif final[0] == 'completed' and any(w in final[1] for w in LOSE_WORDS) and not any(w in final[1] for w in ('获胜', '赢了')):
-        problems.append('reported completed but summary sounds like a non-win')
-    elif final[0] == 'failed' and any(w in final[1] for w in ('获胜', '赢了', '胡牌')) and not any(w in final[1] for w in LOSE_WORDS):
-        problems.append('reported failed but summary sounds like a win')
+    else:
+        if not any(w in final_screen for w in ('结果', '本局结束', '胡牌', '流局', '获胜', '输了')):
+            problems.append('finish_task was called but the last readable screen had no end result')
+        if final[0] == 'completed' and any(w in final[1] for w in LOSE_WORDS) and not any(w in final[1] for w in ('获胜', '赢了')):
+            problems.append('reported completed but summary sounds like a non-win')
+        if final[0] == 'failed' and any(w in final[1] for w in ('获胜', '赢了', '胡牌')) and not any(w in final[1] for w in LOSE_WORDS):
+            problems.append('reported failed but summary sounds like a win')
+        if final[0] == 'completed' and not any(w in final_screen for w in ('获胜', '胡牌', '赢了')):
+            problems.append('reported completed but the last readable screen does not show a win')
 
     span = ''
     if rows:

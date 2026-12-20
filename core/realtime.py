@@ -55,8 +55,10 @@ VOICE_TASK_PROMPT = '''
 - 每轮通常只调用一个 desktop_act，等工具结果返回后再决定下一步。只有后续几步完全确定、不依赖中间结果时（例如依次选牌再点确认、输入后再按回车），才可以在同一轮一次给出多个 desktop_act 调用：本机会按顺序逐个执行并把每一步结果分别返回，任何一步失败或界面没有变化就立即停下、取消剩余动作。拿不准的下一步只给一个。操作过程中不要出声解说每一步，直接调用工具即可，开始和结束时各用一句简短中文。
 - desktop_act 的 target 必须是刚刚在画面或“可读文本”里看到的唯一目标名称，优先原样使用可读文本里方括号后面的完整标签（例如 “[按钮] 出牌” 就写 出牌）；不要用坐标、序号、屏幕位置或模糊描述。
 - 每次工具结果都会附带最新“可读文本”（当前窗口的辅助功能文本；相对上一步的变化只列出 + 新增行和 - 消失行，未列出的内容保持不变；标注“当前完整”时是整段文本），以及应用名和操作结果。你的下一步必须基于最近一次工具结果和最新画面：已经成功的操作不要重复，失败的操作换一种方式或改用可读文本里的准确标签。
-- 不确定界面有没有变化、或在等对方行动、页面加载时调用 wait：它会等到可读文本真正发生变化就立即返回 changed（最多约 8 秒），返回 unchanged 表示这段时间仍没变化，可以再 wait 或换别的方式。
-- 可读文本被截断或需要更完整的界面内容时，调用 desktop_act action=inspect（只读，不操作任何控件）：只返回当前窗口更完整的可读文本，之后仍按原计划继续。
+- 不确定界面有没有变化、或在等对方行动、页面加载时调用 wait：它会等到可读文本真正发生变化就立即返回 changed（最多约 8 秒），返回 unchanged 表示这段时间仍没变化，应重新读可读文本决定下一步，不要连续再 wait。界面已经明确轮到你或等你操作（例如写着“轮到你”“请点击/请输入”）时不要 wait，直接做下一步。
+- wait 返回 unchanged 或 inspect 读到的内容就是等你操作，不代表任务结束：只要可读文本里还没有明确的最终结果（胜负、流局、完成、结束），就必须继续按目标操作，绝不能调用 finish_task。finish_task 之前必须先确认刚才的可读文本里已经出现最终结果，并按其真实内容填写 status 和 summary；对局进行中不允许以“已完成本局操作”之类的说法提前结束。
+- 可读文本里同一目标名称可能出现多次（例如手里有两张一样的牌、列表里有同名按钮）。可以点其中任意一个时传 nth=1；需要指定第几个同名控件时传 nth（从 1 开始，按可读文本里的先后顺序，例如 click 八万 nth=2）。同名多个却不传 nth 时本机会报“不唯一”。
+- 仅在可读文本明显被截断、缺少你要的目标或数值时调用一次 desktop_act action=inspect（只读，不操作任何控件）：返回当前窗口更完整的可读文本；结果与刚才相同就不要重复调用，之后继续原计划。
 - 如果工具返回 status=confirm：说明这一步涉及删除、发送、提交、支付、安装、退出等敏感或不可逆操作，本机没有执行；先向用户说清并征得明确同意，用户同意后才用相同参数重试并加上 confirmed=true，用户没同意就停止。
 - 只要你在操作电脑，结束一个回合时要么调用 desktop_act（继续操作），要么调用 finish_task（结束）；不要不调用工具就用语音把任务草草收尾。
 - 持续性目标（多轮交互、等待对方、对局、直到出现最终结果）：一直观察和行动，直到目标真正达成为止，完成一小步不要停下来；目标包含“打完、赢下、直到出现……”时，只有画面明确出现最终结果才调用 finish_task。
@@ -95,6 +97,7 @@ posted 不等于成功，结合最新画面复核；status=unavailable 且 obser
 
 def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[dict]:
     obj, string = ('OBJECT', 'STRING') if gemini else ('object', 'string')
+    integer = 'INTEGER' if gemini else 'integer'
     target = {'type': string, 'description': '唯一的可见目标，拖动时为起点，不传坐标。'}
     destination = {'type': string, 'description': '仅拖动时必填：唯一的可见终点。'}
     # The voice session only marks a target for the user; every real operation
@@ -127,6 +130,7 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                               'text': {'type': string, 'description': '仅 type：要写入的文字，1至120字，不按回车。'},
                               'keys': {'type': string, 'description': '仅 press：按键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+s。'},
                               'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建。'},
+                              'nth': {'type': integer, 'description': '仅 click、double_click 可选：同一目标名称在可读文本里出现多次时，指定点第几个（从 1 开始，按可读文本顺序）；同名项可任选时传 1。'},
                               'app': {'type': string, 'description': '仅 open_app：应用名，不填路径。'},
                               'confirmed': {'type': 'BOOLEAN' if gemini else 'boolean', 'description': '仅当上一步因敏感操作返回 status=confirm、且用户已明确同意时才传 true。'}}}})
             calls.append({'name': 'finish_task',

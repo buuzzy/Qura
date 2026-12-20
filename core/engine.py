@@ -80,9 +80,14 @@ def live_action(args):
     sensitive = False
     try:
         if action in ('click', 'double_click'):
-            if set(rest) != {'action', 'target'}:
+            if set(rest) - {'nth'} != {'action', 'target'}:
                 return None
             target = target_text(rest.get('target'))
+            if 'nth' in rest:
+                nth = rest['nth']
+                if type(nth) is not int or not 1 <= nth <= 20:
+                    return None
+                out['nth'] = nth
             sensitive = bool(SENSITIVE.search(normalized(target)))
             out['target'] = target
         elif action == 'type':

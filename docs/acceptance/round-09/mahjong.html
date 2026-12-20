@@ -176,7 +176,7 @@
     pushRecent('你 打出 ' + name(t));
     S.myTurn = false; S.canWin = false; S.drawn = -1; S.phase = 'ai';
     render();
-    later(function(){ aiAct(); }, 190);
+    later(function(){ drawFor(AI); }, 190);
   }
   function onHu(){
     if (!S || S.ended) return;

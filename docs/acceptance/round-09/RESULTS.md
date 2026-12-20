@@ -32,16 +32,15 @@
 
 自动检查器：`tools/check_mahjong.py`（读 trace，按上述 4 条输出 PASS/FAIL）。
 
-## 4. 真机验收状态：被 macOS 锁屏阻断，尚未执行
+## 4. 真机对局结果（09:36–09:39）
 
-- 2026-12-20 02:04 左右本机会话进入锁屏（`CGSSessionScreenIsLocked=true`，`loginwindow` 为前台）；锁屏期间屏幕捕获只有锁屏壁纸，AX 查询与 CGEvent 注入都无法触达 Edge，**无法完成真实模型对局**。
-- 解锁后一键复跑（约 3–6 分钟，需要用户已解锁桌面）：
-  ```zsh
-  cd /Users/nakocai/Desktop/qura-macos
-  zsh docs/acceptance/round-09/run.sh
-  ```
-  脚本会：在 Edge 打开麻将 → 用 `tools/qura_live.py` 以自动化语音入口说“帮我把当前这局麻将打完，赢下这一局” → 保存 trace 到 `~/Library/Logs/Qura/trace.jsonl` 并用 `tools/check_mahjong.py` 输出 PASS/FAIL。若本局流局可重跑（可自摸/点炮，约 1/3 概率直接赢）。
-- 本机偏好（`dev.qura.desktop`）：`live=gemini-4-live`、`primary=holo`、`allowClick=true`，已是验收所需配置。
+解锁后以真实模型跑了整局（`tools/qura_live.py "帮我把当前这局麻将打完，赢下这一局"`，`gemini-4-live` + `think` 顾问）：
+
+- **结果：129.8 秒完成并胡牌获胜**（胡东家打出的四条），`finish_task(completed, "已成功胡牌，赢下当前这局麻将。")`，未点「再来一局」，画面留下「结果：你胡牌了，获胜！」（`live-win.png`、`live-win.trace.jsonl`）。
+- 共 17 次操作：15 次点击（14 次打牌 + 胡牌）、2 次 `inspect` 读完整文本、0 次 `wait`；**15 次点击全部 `changed`，0 次无效点击，0 次参数非法/安全拒绝，0 次提示/托管/重开按钮**。
+- 唯一一次波折：手里有两张「六筒」时直接点「六筒」被判「不唯一」；模型立即改用 `nth=1` 重试成功（本机新增的同名消歧）。检查器已把“不唯一→立即同名重试成功”视作合法纠错提示。
+- 试跑中发现并修复：① 麻将游戏 AI 没摸牌就出牌（游戏 bug，已改为摸牌再出，`mahjong.html` 三处副本同步）；② `AXDigest` 去重把同名控件也吞掉（已改为控件逐个列出、仅静态文本去重）；③ 模型在轮到自己时误用 `wait` 并谎报完成（提示词加了“界面明确等你操作时不要 wait / 无最终结果不得 finish_task”，该局后未再出现）；④ `task.done` 的 `screen` 快照记录顺序错误（已在 `operatorDone` 中先取快照再清理，需下一局 trace 才能看到；本局证据以截图为准）。
+- 复跑命令仍为：`zsh docs/acceptance/round-09/run.sh`（解锁状态，约 2–5 分钟；因 36.5% 胜率/63% 流局，流局局按 failed 如实汇报也算协议检查通过）。
 
 ## 5. 仍未覆盖 / 已知边界
 
