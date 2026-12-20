@@ -1461,7 +1461,7 @@ struct PointerPlan {
                     if windowStable { observation = binding?.background == true ? "background" : "focused" }
                 } else if current.directAX, let input = current.plan?.input {
                     guard let binding, let hit = current.nativeHit else { throw Problem("field") }
-                    if stable, NativeTarget.confirms(hit, input: input, in: binding) { observation = "entered" }
+                    if stable, await NativeTarget.confirms(hit, input: input, in: binding) { observation = "entered" }
                 } else if let input = current.plan?.input {
                     guard let binding, let field = current.field, let spot = spots.first else { throw Problem("field") }
                     let point = spot.quartz(settled.viewport)
@@ -1508,7 +1508,7 @@ struct PointerPlan {
                 // receipt for any field.
                 guard let input = current.plan?.input, let binding else { throw Problem("feedback") }
                 if current.directAX {
-                    guard let hit = current.nativeHit, NativeTarget.confirms(hit, input: input, in: binding)
+                    guard let hit = current.nativeHit, await NativeTarget.confirms(hit, input: input, in: binding)
                     else { throw Problem("feedback") }
                 } else {
                     guard let field = current.field, let spot = spots.first else { throw Problem("feedback") }

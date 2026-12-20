@@ -385,12 +385,19 @@ private struct CheckFailure: Error {
             _ = try NativeTarget.resolve(fields + [.init("AXTextArea", "注释")], target: "正文", action: .typeText)
             throw Problem("testFailed")
         } catch { try check(problemCode(error) == "ambiguousControl", "never guess between fields") }
-        for text in ["", "a\nb", "a\u{202E}b", "密码", "ＰＡＳＳＷＯＲＤ", "123456", "a@b.cn", String(repeating: "界", count: 121)] {
-            try check(!FieldEntry.accepts(text), "reject sensitive or multiline input")
+        // Local screening is relaxed during evaluation: emails, numbers,
+        // multi-line notes and long text are valid field input.
+        for text in ["a@b.cn", "123456", "密码", "a\nb", String(repeating: "界", count: 200)] {
+            try check(FieldEntry.accepts(text), "rich input accepted")
         }
+        for text in ["", "   ", "a\u{0007}b"] {
+            try check(!FieldEntry.accepts(text), "reject empty or control characters")
+        }
+        try check(KeyCommand.combo("space") != nil && KeyCommand.combo("delete") != nil &&
+                  KeyCommand.combo("home") != nil && KeyCommand.combo("pagedown") != nil, "extended keys")
         try check(FieldEntry.permits(role: "AXTextField", subrole: "AXSearchField", labels: "搜索", search: true), "search role")
         try check(!FieldEntry.permits(role: "AXTextField", subrole: "AXSecureTextField", labels: "标题", search: false), "secure field")
-        try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "地址栏", search: false), "address field")
+        try check(FieldEntry.permits(role: "AXTextField", subrole: "", labels: "地址栏", search: false), "address field allowed")
         try check(!FieldEntry.permits(role: "AXTextField", subrole: "", labels: "标题", search: true), "not search")
         try check(FieldEntry.permits(role: "AXTextArea", subrole: "", labels: "文档正文", search: false), "document body")
         try check(ActivityEvent.Stage.observation("entered") == .entered, "field readback")

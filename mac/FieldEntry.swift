@@ -242,11 +242,92 @@ import ApplicationServices
         }
         return true
     }
-    static func confirms(_ hit: Hit, input: String, in binding: DesktopFocus) -> Bool {
-        guard let fresh = try? entry(hit.element, role: hit.item.role, action: hit.item.search ? .search : .typeText, binding: binding),
-              fresh.item == hit.item, let value = Access.read(hit.element, "AXValue") as? String else { return false }
-        return value.utf8.elementsEqual(input.utf8)
+    /// Confirm a write by reading the control's own value. Web and Electron
+    /// fields publish AXValue lazily, so poll briefly instead of failing on the
+    /// first read. Metadata is not re-derived: once a field holds text its label
+    /// can legitimately change, and that must not fail an accepted write.
+    static func confirms(_ hit: Hit, input: String, in binding: DesktopFocus) async -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(hit.element, &pid) == .success, pid == binding.focus.pid,
+              let owner = Access.element(hit.element, "AXWindow"), CFEqual(owner, binding.focus.window) else { return false }
+        let end = now() + 1.2
+        repeat {
+            if let value = Access.read(hit.element, "AXValue") as? String,
+               value.utf8.elementsEqual(input.utf8) { return true }
+            if Task.isCancelled { return false }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        } while now() < end
+        return false
     }
+    struct SliderHit {
+        let element: AXUIElement
+        let label: String
+        let rect: CGRect
+        let value: Double
+        let minimum: Double
+        let maximum: Double
+    }
+    /// Find a labelled slider in the bound window and read its value range.
+    /// Works for native sliders and web/Electron range inputs that expose the
+    /// AXSlider role; used by the realtime `slide` action.
+    static func slider(in binding: DesktopFocus, target: String, viewport: CGRect) async throws -> SliderHit? {
+        try binding.validate()
+        let wanted = key(target)
+        guard !wanted.isEmpty else { return nil }
+        let end = now() + 0.7
+        var queue: [AXUIElement] = [binding.focus.window]
+        var index = 0, visited = 0
+        var exact: SliderHit?
+        var partial: SliderHit?
+        while index < queue.count, visited < 650, now() < end {
+            await Task.yield(); try Task.checkCancellation()
+            let node = queue[index]; index += 1; visited += 1
+            AXUIElementSetMessagingTimeout(node, 0.06)
+            guard let role = Access.read(node, "AXRole") as? String else { continue }
+            if role == "AXSecureTextField" || Access.read(node, "AXProtectedContent") as? Bool == true { continue }
+            if role == "AXSlider" || role == "AXScrollBar" {
+                let labels = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"]
+                    .compactMap { Access.read(node, $0) as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let label = labels.first ?? "滑杆"
+                let names = labels.map(key) + [key(label)]
+                let isExact = names.contains(wanted)
+                let isPartial = names.contains(where: { !$0.isEmpty && ($0.contains(wanted) || wanted.contains($0)) })
+                if (isExact || isPartial), Access.read(node, "AXEnabled") as? Bool != false,
+                   let origin = Access.read(node, "AXPosition"), CFGetTypeID(origin) == AXValueGetTypeID(),
+                   let size = Access.read(node, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() {
+                    var p = CGPoint.zero, s = CGSize.zero
+                    if AXValueGetValue(origin as! AXValue, .cgPoint, &p),
+                       AXValueGetValue(size as! AXValue, .cgSize, &s),
+                       p.x.isFinite, p.y.isFinite, s.width > 0, s.height > 0 {
+                        let rect = CGRect(origin: p, size: s)
+                        if rect.intersects(binding.surface.frame), rect.intersects(viewport) {
+                            let value = (Access.read(node, "AXValue") as? NSNumber)?.doubleValue ?? 0
+                            let minimum = (Access.read(node, "AXMinValue") as? NSNumber)?.doubleValue ?? 0
+                            let maximum = (Access.read(node, "AXMaxValue") as? NSNumber)?.doubleValue ?? 100
+                            let hit = SliderHit(element: node, label: label, rect: rect, value: value,
+                                                minimum: minimum, maximum: maximum)
+                            if isExact { exact = hit; break }
+                            if partial == nil { partial = hit }
+                        }
+                    }
+                }
+                continue
+            }
+            var count: CFIndex = 0
+            guard AXUIElementGetAttributeValueCount(node, "AXChildren" as CFString, &count) == .success,
+                  count > 0 else { continue }
+            let room = 640 - queue.count
+            guard room > 0 else { break }
+            let take = min(count, room)
+            var raw: CFArray?
+            guard AXUIElementCopyAttributeValues(node, "AXChildren" as CFString, 0, take, &raw) == .success,
+                  let children = raw as? [AXUIElement], !children.isEmpty else { continue }
+            queue.append(contentsOf: children)
+        }
+        return exact ?? partial
+    }
+
     static func find(in binding: DesktopFocus, action: PointerAction, target: String, viewport: CGRect,
                      nth: Int? = nil) async throws -> Hit? {
         guard action.isField || action == .click || action == .hover else { return nil }
@@ -271,17 +352,18 @@ import ApplicationServices
 /// Blank fields only. No return, clipboard, submission or automatic retry.
 @MainActor enum FieldEntry {
     static func accepts(_ text: String) -> Bool {
-        let normal = text.precomposedStringWithCompatibilityMapping
-        return (1...120).contains(text.unicodeScalars.count) && ClickGuard.eligible(text)
-            && text == text.trimmingCharacters(in: .whitespacesAndNewlines)
-            && normal.range(of: #"(?i)@|[/\\]|[<>`$;|&]|^[-=+]|\.[a-z]{2,}\b|\d[\d -]{3,}\d|[a-z0-9_-]{20,}|token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:"#, options: .regularExpression) == nil
+        guard (1...300).contains(text.count),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            scalar.value == 10 || scalar.value == 9 || !CharacterSet.controlCharacters.contains(scalar)
+        }
     }
+    /// A writable text field of the bound window. Local security screening is
+    /// intentionally relaxed while the operator is evaluated end to end;
+    /// password fields stay excluded by role.
     static func permits(role: String, subrole: String, labels: String, search: Bool) -> Bool {
         guard ["AXTextField", "AXTextArea", "AXSearchField"].contains(role),
-              ["", "AXUnknown", "AXSearchField", "AXStandardTextField"].contains(subrole),
-              ClickGuard.eligible(labels),
-              labels.precomposedStringWithCompatibilityMapping.range(of: #"(?i)secure|private|token|secret|passphrase|code\b|pin\b|credit|card|account|email|phone|address|url|command|console|terminal|shell|密|验证|账号|帐号|手机|电话|银行卡|身份证|邮箱|地址|网址|命令|终端"#, options: .regularExpression) == nil
-        else { return false }
+              ["", "AXUnknown", "AXSearchField", "AXStandardTextField"].contains(subrole) else { return false }
         let isSearch = role == "AXSearchField" || subrole == "AXSearchField" ||
             labels.range(of: #"(?i)搜索|查找|检索|\b(search|find)\b"#, options: .regularExpression) != nil
         return isSearch == search

@@ -29,6 +29,16 @@ import AppKit
     private var lastInput: TimeInterval = 0
     private var lastFrame: TimeInterval = 0
     private var lastMeter: TimeInterval = 0
+    // Audio is a side channel for the live operator. When the route breaks we
+    // stay silent for the rest of the session instead of dropping the task.
+    private var muted = false
+    // Repeat guard: an action that already failed or changed nothing is refused
+    // when the model asks for it again, so a stuck step cannot loop forever.
+    private var opRepeats: [String: Int] = [:]
+    // Doubt about the last real step. While it stands, a `completed` claim is
+    // refused: the model must first make a step that actually takes effect.
+    private var opDoubt: String?
+    private var opLastReal = ""
     // Realtime operator: actions run one at a time, executed locally by
     // TaskRunner.act while the live model keeps watching the shared screen. A
     // streamed turn may queue several actions; the queue stops at the first
@@ -181,7 +191,7 @@ import AppKit
             }
             self.send(["type": "mic", "data": data])
         }
-        audio.failed = { [weak self] in self?.halt(Problem($0).label) }
+        audio.failed = { [weak self] in self?.degradeAudio($0) }
         installMenus()
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
@@ -355,6 +365,7 @@ import AppKit
         stopTakeoverWatch()
         opQueue.removeAll(); opBaseline = ""; opLastDigest = ""
         nudgeStreak = 0; operatorStep = 0
+        opRepeats.removeAll(); opDoubt = nil; opLastReal = ""
         liveCall = nil; thinkCall = nil; operatorActive = false
         source?.stream.minInterval = 1
         if cancelled && wasActive {
@@ -371,6 +382,9 @@ import AppKit
         case "open_app": return "打开 \(arg)"
         case "wait": return "等待画面变化"
         case "inspect": return "读取完整界面文本"
+        case "drag": return "拖动「\(target)」到「\(arg)」"
+        case "long_press": return "长按「\(target)」"
+        case "slide": return "滑动「\(target)」到 \(arg)"
         default: return action
         }
     }
@@ -466,12 +480,26 @@ import AppKit
         let target = packet["target"] as? String ?? ""
         let verb = action
         var arg = ""
+        var destination = ""
+        var value: Double = 0
+        var ms: Int = 0
         switch action {
         case "click", "double_click": arg = target
-        case "type": arg = packet["text"] as? String ?? ""
+        case "type":
+            arg = packet["text"] as? String ?? ""
+            destination = target
         case "press": arg = packet["keys"] as? String ?? ""
         case "menu": arg = packet["menu"] as? String ?? ""
         case "open_app": arg = packet["app"] as? String ?? ""
+        case "drag":
+            arg = target
+            destination = packet["destination"] as? String ?? ""
+        case "long_press":
+            arg = target
+            ms = (packet["ms"] as? NSNumber)?.intValue ?? 700
+        case "slide":
+            arg = target
+            value = (packet["value"] as? NSNumber)?.doubleValue ?? .nan
         case "wait", "inspect": break
         default:
             send(["type": "op_result", "id": id, "status": "rejected", "outcome": "不支持的操作 \(action)"])
@@ -479,8 +507,17 @@ import AppKit
         }
         let hint = action == "type" ? target : ""
         let nth = action == "click" || action == "double_click" ? packet["nth"] as? Int : nil
-        opQueue.append(PendingAct(id: id, action: action, target: hint, nth: nth,
-                                  command: Command(verb: verb, arg: arg)))
+        let command = Command(verb: verb, arg: arg, destination: destination, value: value, ms: ms)
+        let signature = [verb, arg, destination, value.isNaN ? "" : String(value)].joined(separator: "｜")
+        if let seen = opRepeats[signature], seen >= 2 {
+            Trace.log("op.repeat_blocked", ["action": action, "arg": String(arg.prefix(60)), "seen": seen])
+            send(["type": "op_result", "id": id, "status": "not_executed", "observation": "failed",
+                  "outcome": "同一动作「\(actionLabel(action, target, arg))」已连续 \(seen) 次没有效果，本机拒绝重复执行；请先 inspect 看清当前状态，或换一种方式（换目标名、换控件、先滚动或先按键）",
+                  "digest": "", "app": "", "window": ""])
+            touchOperator()
+            return
+        }
+        opQueue.append(PendingAct(id: id, action: action, target: hint, nth: nth, command: command))
         touchOperator()
         pumpOperator()
     }
@@ -526,6 +563,21 @@ import AppKit
         let ineffective = result.ok && result.observation == "unchanged"
             && done.command.verb != "wait" && done.command.verb != "inspect"
         let switched = !wasFirst && windowKey != opBaseline
+        // Track doubt and repeats for real steps only; reads never count.
+        if done.command.verb != "wait" && done.command.verb != "inspect" {
+            let signature = [done.command.verb, done.command.arg, done.command.destination,
+                             done.command.value.isNaN ? "" : String(done.command.value)].joined(separator: "｜")
+            opLastReal = done.command.summary
+            if !result.ok || ineffective {
+                opRepeats[signature, default: 0] += 1
+                opDoubt = !result.ok
+                    ? "上一步「\(done.command.summary)」失败：\(String(result.outcome.prefix(60)))"
+                    : "上一步「\(done.command.summary)」没有让界面产生任何变化"
+            } else {
+                opRepeats[signature] = nil
+                opDoubt = nil
+            }
+        }
         if !opQueue.isEmpty {
             if !result.ok || ineffective || switched {
                 let why = !result.ok ? "上一步「\(done.command.summary)」没有成功"
@@ -570,7 +622,7 @@ import AppKit
         operatorWork?.cancel()
         operatorWork = Task { [weak self] in
             guard let self else { return }
-            let result = await self.runner.think(question, prefs: prefs)
+            let result = await self.runner.think(question, prefs: prefs, source: source)
             guard !Task.isCancelled, self.thinkCall == id, self.phase == .live else { return }
             self.thinkCall = nil
             self.touchOperator()
@@ -584,10 +636,20 @@ import AppKit
         }
     }
     private func operatorDone(_ packet: Packet) {
-        let lastScreen = String(opLastDigest.suffix(260))
-        resetOperator(cancelled: false)
         let status = packet["status"] as? String ?? "completed"
         let summary = packet["summary"] as? String ?? ""
+        if status == "completed", let doubt = opDoubt, phase == .live, liveCall == nil, opQueue.isEmpty {
+            // The last real step did not take effect, so a completion claim would
+            // be a false report. Keep the task open and make the model re-check.
+            Trace.log("task.finish_blocked", ["reason": doubt, "summary": String(summary.prefix(80))])
+            touchOperator()
+            bar.render(.live, "正在执行任务", detail: "完成声明被本机驳回：" + String(doubt.prefix(40)), busy: true)
+            send(["type": "text", "text": "不能报告完成：" + doubt
+                  + "。请先用 desktop_act(action=inspect) 复核当前界面；若目标已达成，先做一次能真正生效的操作再调用 finish_task；若确实做不到，用 finish_task(status=failed) 如实结束。"])
+            return
+        }
+        let lastScreen = String(opLastDigest.suffix(260))
+        resetOperator(cancelled: false)
         Trace.log("task.done", ["id": packet["id"] ?? "", "status": status, "summary": String(summary.prefix(80)),
                                 "screen": lastScreen])
         guard phase == .live else { return }
@@ -610,6 +672,16 @@ import AppKit
             guard let self, !self.locator.busy else { return }
             self.bar.render(self.phase, self.defaultLine)
         }
+    }
+    /// Keep the live session running when audio breaks: the operator still sees
+    /// the screen and acts, it just stops speaking for the rest of the session.
+    private func degradeAudio(_ code: String) {
+        guard !muted else { return }
+        muted = true
+        Trace.log("audio.degraded", ["code": code, "phase": "\(phase)"])
+        audio.stop()
+        bar.setMeter(0)
+        if phase == .live { message("语音播报已停用，继续以文字和屏幕操作") }
     }
     private func halt(_ label: String? = nil) {
         Trace.log("session.halt", ["reason": label ?? "reset", "phase": "\(phase)"])
@@ -824,7 +896,10 @@ import AppKit
     private func online() {
         guard phase == .connecting, let screen = source else { return }
         handshake?.cancel(); handshake = nil
-        do { try audio.start() } catch { halt(Problem(problemCode(error)).label); return }
+        muted = false
+        // A missing or broken audio route must not block a screen task: the
+        // session continues silently and the model still sees and acts.
+        do { try audio.start() } catch { degradeAudio(problemCode(error)) }
         Trace.log("session.online", ["model": prefs.live])
         phase = .live; liveSince = epoch; lastInput = 0; lastFrame = 0
         screen.stream.minInterval = 1
@@ -999,8 +1074,10 @@ import AppKit
             if phase != .idle, let body = packet["payload"] as? Packet { link.send(body) }
         case "online": online()
         case "audio":
-            if phase == .live, prefs.sound, let bytes = packet["data"] as? String {
-                do { try audio.play(bytes) } catch { halt(Problem(problemCode(error)).label) }
+            if phase == .live, prefs.sound, !muted, let bytes = packet["data"] as? String {
+                // Playback is optional for the live operator: a route change must
+                // never end a running desktop task. Degrade to silent instead.
+                do { try audio.play(bytes) } catch { degradeAudio(problemCode(error)) }
             }
         case "caption":
             if phase == .live, let words = packet["text"] as? String {

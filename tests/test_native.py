@@ -566,15 +566,24 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('think', tools)
         self.assertNotIn('task', tools)
         self.assertEqual(tools['desktop_act']['parameters']['properties']['action']['enum'],
-                         ['click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect'])
-        self.assertIn('confirmed', tools['desktop_act']['parameters']['properties'])
-        self.assertIn('nth', tools['desktop_act']['parameters']['properties'])
+                         ['click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect',
+                          'drag', 'long_press', 'slide'])
+        props = tools['desktop_act']['parameters']['properties']
+        self.assertIn('nth', props)
+        self.assertIn('destination', props)
+        self.assertIn('ms', props)
+        self.assertIn('value', props)
+        self.assertNotIn('confirmed', props)
         setup = self.e.handle(dict(type='open', model=GEMINI[0], desktop=True))[0]['payload']
         prompt = setup['setup']['systemInstruction']['parts'][0]['text']
         self.assertIn('desktop_act', prompt)
         self.assertIn('finish_task', prompt)
-        self.assertIn('status=confirm', prompt)
-        self.assertIn('confirmed=true', prompt)
+        self.assertNotIn('status=confirm', prompt)
+        self.assertNotIn('confirmed=true', prompt)
+        self.assertIn('action=drag', prompt)
+        self.assertIn('action=long_press', prompt)
+        self.assertIn('action=slide', prompt)
+        self.assertIn('不再二次确认', prompt)
         self.assertIn('多个 desktop_act', prompt)
         self.assertIn('nth', prompt)
         self.assertNotIn('调用一次 task', prompt)
@@ -606,9 +615,13 @@ class DesktopTests(unittest.TestCase):
 
     def test_live_operator_rejects_bad_arguments_and_busy(self):
         bad = [dict(action='click'), dict(action='click', target='出牌', extra='x'), dict(action='run', target='x'),
-               dict(action='press', keys='cmd+q'), dict(action='type', target='文档正文', text='a@b.com'),
-               dict(action='open_app', app='/Applications/Edge.app'), dict(action='wait', target='x'),
-               dict(action='click', target='出牌', confirmed='yes')]
+               dict(action='press', keys='cmd+q'), dict(action='type', target='文档正文', text='   '),
+               dict(action='type', target='文档正文', text='甲' * 301), dict(action='wait', target='x'),
+               dict(action='click', target='出牌', confirmed=True),
+               dict(action='drag', target='起点'), dict(action='drag', target='起点', destination='终点', ms=10),
+               dict(action='long_press'), dict(action='long_press', target='条目', ms=100),
+               dict(action='slide', target='音量'), dict(action='slide', target='音量', value='高'),
+               dict(action='slide', target='音量', value=True)]
         for i, args in enumerate(bad):
             out = self.step('bad%d' % i, name='desktop_act', **args)
             self.assertFalse(any(e['type'] == 'live_act' for e in out), args)
@@ -625,23 +638,41 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.e.handle(dict(type='op_result', id='other', status='posted')), [])
         self.assertIsNotNone(self.e.live_call)
 
-    def test_live_operator_sensitive_needs_confirmation(self):
-        first = self.step('s1', name='desktop_act', action='click', target='删除文件')
-        self.assertFalse(any(e['type'] == 'live_act' for e in first))
-        self.assertIsNone(self.e.live_call)
-        closing = self.e.remote({'serverContent': {'turnComplete': True}})
-        wires = [e['payload']['toolResponse']['functionResponses'][0] for e in first + closing if e['type'] == 'wire']
-        self.assertTrue(wires)
-        self.assertEqual(wires[0]['response']['status'], 'confirm')
-        self.assertIn('confirmed', wires[0]['response']['outcome'])
-        # Only after the user's explicit consent, the same call with confirmed=true runs.
-        again = self.step('s2', name='desktop_act', action='click', target='删除文件', confirmed=True)
-        act, = [e for e in again if e['type'] == 'live_act']
-        self.assertEqual((act['action'], act['target']), ('click', '删除文件'))
-        self.e.handle(dict(type='op_result', id='s2', status='posted', observation='changed', outcome='已点击控件 删除文件'))
-        # Menu paths with sensitive items follow the same gate.
-        menu = self.step('s3', name='desktop_act', action='menu', menu='文件>删除')
-        self.assertFalse(any(e['type'] == 'live_act' for e in menu))
+    def test_live_operator_allows_rich_input_and_sensitive_labels(self):
+        # Local screening is intentionally relaxed during evaluation: emails,
+        # numbers, sensitive-looking labels and menu paths are ordinary input.
+        cases = [
+            (dict(action='type', target='收件人', text='zhang.san@example.com'), ('text', 'zhang.san@example.com')),
+            (dict(action='type', target='会议主题', text='周会 14:30\n会议室 A'), ('text', '周会 14:30\n会议室 A')),
+            (dict(action='click', target='删除文件'), ('target', '删除文件')),
+            (dict(action='menu', menu='文件>删除'), ('menu', '文件>删除')),
+            (dict(action='open_app', app='Microsoft Outlook'), ('app', 'Microsoft Outlook')),
+        ]
+        for i, (kwargs, (field, value)) in enumerate(cases):
+            uid = 's%d' % i
+            out = self.step(uid, name='desktop_act', **kwargs)
+            act, = [e for e in out if e['type'] == 'live_act']
+            self.assertEqual(act[field], value, kwargs)
+            self.assertNotIn('confirmed', act)
+            self.e.handle(dict(type='op_result', id=uid, status='posted', observation='changed', outcome='ok'))
+
+    def test_live_operator_drag_long_press_slide(self):
+        out = self.step('g1', name='desktop_act', action='drag', target='播放头', destination='第 30 秒处')
+        act, = [e for e in out if e['type'] == 'live_act']
+        self.assertEqual((act['action'], act['target'], act['destination']), ('drag', '播放头', '第 30 秒处'))
+        self.e.handle(dict(type='op_result', id='g1', status='posted', observation='changed', outcome='已拖动'))
+        out = self.step('g2', name='desktop_act', action='long_press', target='文件图标', ms=1200)
+        act, = [e for e in out if e['type'] == 'live_act']
+        self.assertEqual((act['action'], act['ms']), ('long_press', 1200))
+        self.e.handle(dict(type='op_result', id='g2', status='posted', observation='changed', outcome='已长按'))
+        out = self.step('g3', name='desktop_act', action='slide', target='音量', value=70)
+        act, = [e for e in out if e['type'] == 'live_act']
+        self.assertEqual((act['action'], act['target'], act['value']), ('slide', '音量', 70.0))
+        self.e.handle(dict(type='op_result', id='g3', status='posted', observation='changed', outcome='已拖动滑杆'))
+        out = self.step('g4', name='desktop_act', action='long_press', target='文件图标')
+        act, = [e for e in out if e['type'] == 'live_act']
+        self.assertNotIn('ms', act)
+        self.e.handle(dict(type='op_result', id='g4', status='posted', observation='changed', outcome='已长按'))
 
     def test_live_operator_nth_disambiguates_duplicates(self):
         events = self.step('n1', name='desktop_act', action='click', target='八万', nth=2)

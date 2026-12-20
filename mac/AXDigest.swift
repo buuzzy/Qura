@@ -11,7 +11,7 @@ import ApplicationServices
 @MainActor enum AXDigest {
     private static let controlRoles: Set<String> = [
         "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
-        "AXMenuItem", "AXMenuButton", "AXDisclosureTriangle", "AXTab",
+        "AXMenuItem", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXSlider",
     ]
     private static let textRoles: Set<String> = ["AXStaticText", "AXHeading"]
     private static let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
@@ -112,18 +112,37 @@ import ApplicationServices
         value.count <= limit ? value : String(value.prefix(limit)) + "…"
     }
 
-    private static func state(_ node: AXUIElement) -> String {
+    private static func state(_ node: AXUIElement, role: String) -> String {
         var flags: [String] = []
         if let enabled = Access.read(node, "AXEnabled") as? Bool, !enabled { flags.append("禁用") }
         if let selected = Access.read(node, "AXSelected") as? Bool, selected { flags.append("已选") }
-        if let value = Access.read(node, "AXValue") as? NSNumber, value.intValue != 0 { flags.append("已选") }
-        if let value = Access.read(node, "AXValue") as? String, ["1", "true", "selected"].contains(value.lowercased()) {
-            if !flags.contains("已选") { flags.append("已选") }
+        if role != "AXSlider" {
+            if let value = Access.read(node, "AXValue") as? NSNumber, value.intValue != 0 { flags.append("已选") }
+            if let value = Access.read(node, "AXValue") as? String, ["1", "true", "selected"].contains(value.lowercased()) {
+                if !flags.contains("已选") { flags.append("已选") }
+            }
         }
         return flags.isEmpty ? "" : "·" + flags.joined(separator: "·")
     }
 
+    private static func number(_ value: Double) -> String {
+        abs(value - value.rounded()) < 0.005 ? String(Int(value.rounded())) : String(format: "%.2f", value)
+    }
+
     private static func describe(_ node: AXUIElement, role: String) -> String? {
+        if role == "AXSlider" {
+            let labels = ["AXTitle", "AXDescription", "AXHelp"].compactMap { Access.read(node, $0) as? String }
+                .map { clean($0) }.filter { !$0.isEmpty }
+            let label = labels.first ?? "滑杆"
+            let state = self.state(node, role: role)
+            guard let raw = Access.read(node, "AXValue") as? NSNumber else {
+                return "[滑杆\(state)] " + clip(label, 48)
+            }
+            let minimum = (Access.read(node, "AXMinValue") as? NSNumber)?.doubleValue ?? 0
+            let maximum = (Access.read(node, "AXMaxValue") as? NSNumber)?.doubleValue ?? 100
+            return "[滑杆\(state)] " + clip(label, 48) + " · 值 " + number(raw.doubleValue) +
+                "（" + number(minimum) + "–" + number(maximum) + "）"
+        }
         if textRoles.contains(role) {
             let candidates = ["AXValue", "AXTitle", "AXDescription"]
             for key in candidates {
@@ -146,7 +165,7 @@ import ApplicationServices
                                            "AXRadioButton": "单选", "AXPopUpButton": "下拉",
                                            "AXMenuItem": "菜单项", "AXMenuButton": "菜单按钮",
                                            "AXDisclosureTriangle": "折叠", "AXTab": "标签"]
-            return "[\(names[role] ?? role)\(state(node))] " + clip(label, 80)
+            return "[\(names[role] ?? role)\(state(node, role: role))] " + clip(label, 80)
         }
         if fieldRoles.contains(role) {
             let label = clean(Access.read(node, "AXTitle") as? String) + " " +

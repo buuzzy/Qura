@@ -26,7 +26,8 @@ FIELD_ACTIONS = ('type_text', 'search')
 NAV_ACTIONS = ('go_back', 'go_forward')
 TOOLS = ('locate_target', 'cancel_target', 'app_action', 'page_step', 'desktop_step', 'task',
          'desktop_act', 'finish_task', 'think', *studio.ACTIONS)
-LIVE_ACTIONS = ('click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect')
+LIVE_ACTIONS = ('click', 'double_click', 'type', 'press', 'menu', 'open_app', 'wait', 'inspect',
+                'drag', 'long_press', 'slide')
 MAX_STEPS = 8  # cropped page or resource chain
 DESKTOP_STEPS = 16
 
@@ -55,11 +56,14 @@ VOICE_TASK_PROMPT = '''
 - 每轮通常只调用一个 desktop_act，等工具结果返回后再决定下一步。只有后续几步完全确定、不依赖中间结果时（例如依次选牌再点确认、输入后再按回车），才可以在同一轮一次给出多个 desktop_act 调用：本机会按顺序逐个执行并把每一步结果分别返回，任何一步失败或界面没有变化就立即停下、取消剩余动作。拿不准的下一步只给一个。操作过程中不要出声解说每一步，直接调用工具即可，开始和结束时各用一句简短中文。
 - desktop_act 的 target 必须是刚刚在画面或“可读文本”里看到的唯一目标名称，优先原样使用可读文本里方括号后面的完整标签（例如 “[按钮] 出牌” 就写 出牌）；不要用坐标、序号、屏幕位置或模糊描述。
 - 每次工具结果都会附带最新“可读文本”（当前窗口的辅助功能文本；相对上一步的变化只列出 + 新增行和 - 消失行，未列出的内容保持不变；标注“当前完整”时是整段文本），以及应用名和操作结果。你的下一步必须基于最近一次工具结果和最新画面：已经成功的操作不要重复，失败的操作换一种方式或改用可读文本里的准确标签。
+- observation=focused 表示这次点击只是把焦点移进了控件（例如点进输入框），界面文本不变但操作已生效：接下来直接 type 或继续操作，不要重复点击。observation=satisfied 表示目标状态本来就已满足（例如滑杆已经在目标值），这一步是成功的，不要重做。observation=visual 表示手势已经发出（例如拖动滑杆），但本机可读文本证明不了结果：必须看画面确认，达成目标就继续，不要因为“文本没变”而判失败或重做。observation=unchanged 才表示这一步可能没生效。
+- 同一个动作连续失败或没有效果时本机会拒绝重复执行并说明原因；这时必须换方法（换目标名、换控件、先滚动、先按键），不要原样再发。
+- type 到已有内容的输入框会在文末追加，不会覆盖；要替换成新内容，先 press cmd+a 再 press backspace，然后 type。写入前先看可读文本里该输入框的当前值，避免写出重复内容。
+- 除点击、双击、输入、按键、菜单、打开应用、等待、inspect 外，还可以：拖动用 action=drag（target 是起点控件或对象名称，destination 是终点控件名称或明确的位置描述，按住从起点拖到终点再松开）；长按用 action=long_press（target 是目标，可选 ms 毫秒，默认 700、最长 5000）；滑杆用 action=slide（target 是可读文本里 [滑杆] 后面的名称，value 是目标数值；可读文本会显示 [滑杆] 名称 · 值 X（最小–最大））。拖动的起点和终点、长按目标、滑杆都按名称或描述，不传坐标。
 - 不确定界面有没有变化、或在等对方行动、页面加载时调用 wait：它会等到可读文本真正发生变化就立即返回 changed（最多约 8 秒），返回 unchanged 表示这段时间仍没变化，应重新读可读文本决定下一步，不要连续再 wait。界面已经明确轮到你或等你操作（例如写着“轮到你”“请点击/请输入”）时不要 wait，直接做下一步。
-- wait 返回 unchanged 或 inspect 读到的内容就是等你操作，不代表任务结束：只要可读文本里还没有明确的最终结果（胜负、流局、完成、结束），就必须继续按目标操作，绝不能调用 finish_task。finish_task 之前必须先确认刚才的可读文本里已经出现最终结果，并按其真实内容填写 status 和 summary；对局进行中不允许以“已完成本局操作”之类的说法提前结束。
+- wait 返回 unchanged 或 inspect 读到的内容就是等你操作，不代表任务结束：只要可读文本里还没有明确的最终结果（胜负、流局、完成、结束），就必须继续按目标操作，绝不能调用 finish_task。finish_task 之前必须先确认刚才的可读文本里已经出现最终结果，并按其真实内容填写 status 和 summary；对局进行中不允许以“已完成本局操作”之类的说法提前结束。上一部真实操作失败或没有生效时，本机会驳回 status=completed，必须先复核或补做一次真正生效的操作；确实做不到就用 status=failed 如实结束，不要谎报完成。
 - 可读文本里同一目标名称可能出现多次（例如手里有两张一样的牌、列表里有同名按钮）。可以点其中任意一个时传 nth=1；需要指定第几个同名控件时传 nth（从 1 开始，按可读文本里的先后顺序，例如 click 八万 nth=2）。同名多个却不传 nth 时本机会报“不唯一”。
 - 仅在可读文本明显被截断、缺少你要的目标或数值时调用一次 desktop_act action=inspect（只读，不操作任何控件）：返回当前窗口更完整的可读文本；结果与刚才相同就不要重复调用，之后继续原计划。
-- 如果工具返回 status=confirm：说明这一步涉及删除、发送、提交、支付、安装、退出等敏感或不可逆操作，本机没有执行；先向用户说清并征得明确同意，用户同意后才用相同参数重试并加上 confirmed=true，用户没同意就停止。
 - 只要你在操作电脑，结束一个回合时要么调用 desktop_act（继续操作），要么调用 finish_task（结束）；不要不调用工具就用语音把任务草草收尾。
 - 持续性目标（多轮交互、等待对方、对局、直到出现最终结果）：一直观察和行动，直到目标真正达成为止，完成一小步不要停下来；目标包含“打完、赢下、直到出现……”时，只有画面明确出现最终结果才调用 finish_task。
 - 遇到需要推理、计算或多步规划的局面（规则博弈、复杂选择、取舍、算不清时），先调用 think 让决策顾问帮你推算；question 只写你当前要决定什么（一句话，不要抄整段可读文本，本机会自动附上最新可读文本和最近操作）。拿到建议后核对可读文本里的目标确实存在，再用 desktop_act 执行。
@@ -67,7 +71,8 @@ VOICE_TASK_PROMPT = '''
 - 对局类目标：每次操作前先读完整可读文本中的局面（阶段、轮到谁、桌面上的牌、你的全部手牌、已选牌、可点按钮、提示行），自己推理合法的走法：先判断桌面牌型与点数，再判断手里的哪些牌能压过它（或作为首家出什么牌型）；出牌前核对“已选”正好是想出的牌，再点确认。不要选出压不过的牌，不要在没有选牌时点确认，也不要在能出牌时随意放弃；不要使用“提示、自动选择、托管、一键完成”等辅助按钮代替自己的决策，除非用户明确要求。
 - 如果操作结果提示不合法、无法压过、请先选择、按钮禁用，或显示界面没有变化，说明这一步没有生效：读提示后先取消/调整已选内容再重试，不要原样重复同一动作，更不要接着乱点。
 - 如果目标针对“当前这一局、这一把、本次”，画面一旦出现最终结果就立即调用 finish_task：达到用户目标用 completed，否则用 failed 并写明本局结果。绝不点击“再来一局、重新发牌、重新开始、刷新”等按钮自行开始新一局，除非用户明确要求重试或一直玩到成功。看到胜负、结束、完成等最终结果时，下一步必须立刻调用 finish_task，不要先用语音总结或结束回合。
-- 输入文字用 desktop_act action=type；需要替换已有内容时先 press cmd+a；用户明确说不要按回车就不要按 enter。只有用户目标明确要求保存、另存为、新建或打开文件时才按 cmd+s 或操作保存/打开对话框；只输入、修改或查看文字时绝不保存，也不要碰文件名输入框。出现目标未要求的保存/打开对话框时按 escape 关闭。
+- 输入文字用 desktop_act action=type，target 是输入框的名称（或 文档正文/正文/文本区/编辑区/搜索框），text 可以是普通文字、邮箱地址、网址、数字、时间、标点、中文或换行，最多 300 字；需要替换已有内容时先 press cmd+a；用户明确说不要按回车就不要按 enter。只有用户目标明确要求保存、另存为、新建或打开文件时才按 cmd+s 或操作保存/打开对话框；只输入、修改或查看文字时不要保存；出现目标未要求的保存/打开对话框时按 escape 关闭。
+- 发送、删除、保存、提交、购买、退出等操作现在会直接执行，本机不再二次确认，模型需要在执行前自己核对可读文本里的对象、内容、收件人、时间是否正确；用户只要求填写、准备或拟好但没要求发送/提交时，不要点发送或提交。
 - 用户提出新目标或改口时，直接按新目标继续，不用提旧目标；用户要求停止或取消时调用 cancel_target。用了 finish_task 之后不要再调用 desktop_act。
 - 本地游戏或互动页面同样属于可执行目标，不允许以“无法操作游戏”为由拒绝。'''
 
@@ -98,6 +103,7 @@ posted 不等于成功，结合最新画面复核；status=unavailable 且 obser
 def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[dict]:
     obj, string = ('OBJECT', 'STRING') if gemini else ('object', 'string')
     integer = 'INTEGER' if gemini else 'integer'
+    number = 'NUMBER' if gemini else 'number'
     target = {'type': string, 'description': '唯一的可见目标，拖动时为起点，不传坐标。'}
     destination = {'type': string, 'description': '仅拖动时必填：唯一的可见终点。'}
     # The voice session only marks a target for the user; every real operation
@@ -126,20 +132,22 @@ def functions(gemini: bool, page: bool = False, desktop: bool = False) -> list[d
                           'description': '在当前实时画面上执行一步操作，返回操作结果和最新可读文本（或其变化）。每轮通常只调用一次；后续几步完全确定的连续操作可以在同一轮给出多个调用，本机按顺序执行并在某步没生效时取消剩余。',
                           'parameters': {'type': obj, 'required': ['action'], 'properties': {
                               'action': {'type': string, 'enum': list(LIVE_ACTIONS)},
-                              'target': {'type': string, 'description': 'click、double_click、type 必填：刚在画面或可读文本里看到的唯一目标名称，原样使用完整标签。'},
-                              'text': {'type': string, 'description': '仅 type：要写入的文字，1至120字，不按回车。'},
-                              'keys': {'type': string, 'description': '仅 press：按键，如 enter、tab、escape、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+s。'},
+                              'target': {'type': string, 'description': 'click、double_click、type、drag、long_press、slide 必填：刚在画面或可读文本里看到的唯一目标名称，原样使用完整标签；drag 时为起点。'},
+                              'text': {'type': string, 'description': '仅 type：要写入的文字，1至300字，可以是邮箱、网址、数字等，不按回车。'},
+                              'keys': {'type': string, 'description': '仅 press：按键，如 enter、tab、escape、space、delete、backspace、home、end、pageup、pagedown、cmd+a、cmd+c、cmd+v、cmd+n、cmd+w、cmd+s。'},
                               'menu': {'type': string, 'description': '仅 menu：菜单路径，用 > 分隔，如 文件>新建。'},
                               'nth': {'type': integer, 'description': '仅 click、double_click 可选：同一目标名称在可读文本里出现多次时，指定点第几个（从 1 开始，按可读文本顺序）；同名项可任选时传 1。'},
                               'app': {'type': string, 'description': '仅 open_app：应用名，不填路径。'},
-                              'confirmed': {'type': 'BOOLEAN' if gemini else 'boolean', 'description': '仅当上一步因敏感操作返回 status=confirm、且用户已明确同意时才传 true。'}}}})
+                              'destination': {'type': string, 'description': '仅 drag：终点控件的名称，或明确的落点描述（如“时间线第 30 秒处”“右侧边缘”）。'},
+                              'ms': {'type': integer, 'description': '仅 long_press 可选：按住毫秒数，默认 700，范围 300–5000。'},
+                              'value': {'type': number, 'description': '仅 slide：滑杆目标数值（使用可读文本里显示的单位范围）。'}}}})
             calls.append({'name': 'finish_task',
                           'description': '目标真正达成、出现最终结果（如胜负揭晓）或确实无法继续时调用，结束本次桌面操作。操作过程中看到最终结果必须先调用本工具再说话。',
                           'parameters': {'type': obj, 'required': ['status', 'summary'], 'properties': {
                               'status': {'type': string, 'enum': ['completed', 'failed'], 'description': '达到用户目标用 completed，否则用 failed。'},
                               'summary': {'type': string, 'description': '一句话结果，不超过60字。'}}}})
             calls.append({'name': 'think',
-                          'description': '请决策顾问推算一步：用于规则博弈、多步规划、复杂取舍等需要深度思考的局面。本机会自动把最新可读文本和最近操作一并交给顾问，只返回简短建议；拿到建议后你自己核对并执行。每轮只调用一次，等结果再继续。',
+                          'description': '请决策顾问推算一步：用于规则博弈、多步规划、复杂取舍等需要深度思考的局面。本机会自动把最新可读文本、最近操作和当前屏幕截图一并交给顾问，只返回简短建议；拿到建议后你自己核对并执行。每轮只调用一次，等结果再继续。',
                           'parameters': {'type': obj, 'required': ['question'], 'properties': {
                               'question': {'type': string, 'description': '你要决定什么，一句话，不超过120字，例如“当前这局下一步出什么牌最好”。不要抄整段可读文本。'}}}})
         else:

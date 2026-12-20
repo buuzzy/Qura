@@ -51,7 +51,21 @@ import Foundation
 
     /// Reset the short action history attached to advisor questions when a new
     /// realtime operation begins.
-    func beginOperator() { opRecent = [] }
+    func beginOperator() { opRecent = []; focusGained = false; noopSatisfied = false; visualOnly = false }
+
+    /// A click that only moves keyboard focus changes no readable text. The
+    /// host reports it as focus, so the model does not retry a click that worked.
+    private var focusGained = false
+    /// The requested state already held, so nothing was changed on purpose.
+    private var noopSatisfied = false
+    /// The gesture was delivered but the readable text cannot prove it; the
+    /// model must confirm on screen instead of treating the step as a miss.
+    private var visualOnly = false
+    private func gainedFocus(_ element: AXUIElement, binding: DesktopFocus) -> Bool {
+        if Access.read(element, "AXFocused") as? Bool == true { return true }
+        if let focused = Access.element(binding.focus.window, "AXFocusedUIElement"), CFEqual(focused, element) { return true }
+        return false
+    }
 
     struct ActResult {
         let ok: Bool
@@ -69,6 +83,7 @@ import Foundation
     func act(_ command: Command, target: String, source: ScreenSource, prefs: Preferences,
              nth: Int? = nil) async -> ActResult {
         let started = now()
+        focusGained = false; noopSatisfied = false; visualOnly = false
         let before = await readable(limit: 3000)
         var outcome = ""
         var ok = true
@@ -112,9 +127,21 @@ import Foundation
         let settled = await settle(previous: before.digest, limit: 3000)
         var observation = settled.changed ? "changed" : (ok ? "unchanged" : "failed")
         if ok && !settled.changed {
-            outcome += "（界面没有变化，这一步可能没有生效：请看可读文本里的提示，不要原样重复）"
-            observation = "unchanged"
+            if focusGained {
+                outcome += "（界面文本未变，但焦点已进入该控件，可以继续输入或操作）"
+                observation = "focused"
+            } else if noopSatisfied {
+                outcome += "（目标状态已经满足，不需要再操作）"
+                observation = "satisfied"
+            } else if visualOnly {
+                outcome += "（可读文本没有变化，请直接看画面确认结果）"
+                observation = "visual"
+            } else {
+                outcome += "（界面没有变化，这一步可能没有生效：请看可读文本里的提示，不要原样重复）"
+                observation = "unchanged"
+            }
         }
+        focusGained = false; noopSatisfied = false; visualOnly = false
         Trace.log("op.settle", ["verb": command.verb, "ok": ok, "obs": observation,
                                 "ms": millis(started), "outcome": String(outcome.prefix(80))])
         record(command, ok: ok, outcome: outcome)
@@ -156,7 +183,7 @@ import Foundation
     /// Generic deliberation tool: hand the current decision question, the fresh
     /// readable window state and recent actions to the advisor model, and
     /// return its short recommendation. The live model still chooses and acts.
-    func think(_ question: String, prefs: Preferences) async -> (ok: Bool, advice: String) {
+    func think(_ question: String, prefs: Preferences, source: ScreenSource?) async -> (ok: Bool, advice: String) {
         let started = now()
         let info = await readable(limit: 3000)
         var lines = ["现在要决定的事：\(question)", "应用：\(info.app)　窗口：\(info.window)"]
@@ -172,9 +199,14 @@ import Foundation
             lines.append("最近操作：")
             lines.append(contentsOf: opRecent)
         }
-        lines.append("请只依据以上可读文本和普遍规则，给出下一步最具体、可执行的建议：明确说出要选择/点击哪些目标，或是否等待。")
+        lines.append("请依据以上可读文本、最近操作、附带的当前屏幕截图和普遍规则，给出下一步最具体、可执行的建议：明确说出要选择/点击/拖动哪些目标、填什么，或是否等待；截图里才看得到的控件可用位置和外观描述。")
+        var jpeg: String?
+        if let source, let shot = try? await source.capture(detail: false) {
+            jpeg = try? await shot.jpeg(detail: false)
+        }
+        Trace.log("think.shot", ["attached": jpeg != nil])
         do {
-            let advice = try await planner.advise(context: lines.joined(separator: "\n"))
+            let advice = try await planner.advise(context: lines.joined(separator: "\n"), jpeg: jpeg)
             Trace.log("think.done", ["ms": millis(started), "chars": advice.count])
             return (true, advice)
         } catch is CancellationError {
@@ -417,7 +449,14 @@ import Foundation
             return try await click(command.arg, double: command.verb == "double_click", nth: nth,
                                     source: source, prefs: prefs)
         case "type":
-            return try await type(command.arg, source: source)
+            return try await type(command.arg, target: command.destination, source: source)
+        case "drag":
+            return try await drag(command.arg, destination: command.destination, source: source, prefs: prefs)
+        case "long_press":
+            return try await longPress(command.arg, ms: command.ms > 0 ? command.ms : 700,
+                                       source: source, prefs: prefs)
+        case "slide":
+            return try await slide(command.arg, value: command.value, source: source)
         default:
             throw Failure(message: "未知命令 \(command.verb)")
         }
@@ -543,6 +582,10 @@ import Foundation
                 let point = hit.spot.quartz(still.viewport)
                 try await postMouse(double ? .doubleClick : .click, at: point, binding: binding)
                 if let fresh = await follow(binding, seconds: 1.8) { runBinding = fresh; binding = fresh }
+                if gainedFocus(hit.element, binding: binding) {
+                    focusGained = true
+                    return "已点击并聚焦控件 \(hit.item.label)"
+                }
                 return "已点击控件 \(hit.item.label)"
             }
         } catch {
@@ -557,6 +600,157 @@ import Foundation
         try await postMouse(double ? .doubleClick : .click, at: point, binding: binding)
         if let fresh = await follow(binding, seconds: 1.8) { runBinding = fresh }
         return "已点击 \(target)"
+    }
+
+    /// Resolve a target name/description to a screen point in the bound
+    /// window: exact AX control first (with optional occurrence), then the
+    /// visual grounding model for canvas-like or unlabelled targets.
+    private func locatePoint(_ target: String, nth: Int? = nil, binding: DesktopFocus, still: Still,
+                             prefs: Preferences) async throws -> CGPoint {
+        do {
+            if let hit = try await NativeTarget.find(in: binding, action: .click, target: target,
+                                                      viewport: still.viewport, nth: nth) {
+                let point = hit.spot.quartz(still.viewport)
+                Trace.log("op.locate", ["target": String(target.prefix(40)), "source": "ax",
+                                        "point": "\(Int(point.x)),\(Int(point.y))"])
+                return point
+            }
+        } catch {
+            let code = problemCode(error)
+            if code == "sensitive" { throw Failure(message: "目标被安全策略禁止") }
+            if code == "ambiguousControl" { throw Failure(message: "目标「\(target)」不唯一，请写得更明确或传 nth") }
+        }
+        let jpeg = try await still.jpeg(detail: false)
+        let point = try await ground(target, jpeg: jpeg, prefs: prefs)
+        Trace.log("op.locate", ["target": String(target.prefix(40)), "source": "grounding",
+                                "point": "\(Int(point.x)),\(Int(point.y))"])
+        try binding.validate()
+        return point
+    }
+
+    /// Drag from one named target/description to another: mouse down on the
+    /// start, interpolated moves, then release on the end point. The start must
+    /// be a real accessibility control: pressing on a guessed point can grab an
+    /// unrelated control (a slider, a scrollbar) and change state by accident.
+    private func drag(_ start: String, destination: String, source: ScreenSource, prefs: Preferences) async throws -> String {
+        let from = start.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !from.isEmpty, !to.isEmpty else { throw Failure(message: "drag 需要 target（起点）和 destination（终点）") }
+        var binding = try await ensureBinding()
+        let still = try await source.capture(detail: false)
+        try binding.validate()
+        guard let hit = try? await NativeTarget.find(in: binding, action: .click, target: from,
+                                                     viewport: still.viewport) else {
+            throw Failure(message: "找不到拖动起点「\(from)」的可访问控件；请改用可读文本里的准确名称，或先 inspect 确认它还在当前窗口")
+        }
+        let a = hit.spot.quartz(still.viewport)
+        Trace.log("op.locate", ["target": String(from.prefix(40)), "source": "ax", "role": "drag_start",
+                                "point": "\(Int(a.x)),\(Int(a.y))"])
+        let b = try await locatePoint(to, binding: binding, still: still, prefs: prefs)
+        let driver = PointerDriver()
+        try await driver.perform(.drag, points: [a, b], deadline: now() + 4.5, didPost: {}, check: { _ in
+            try binding.validate()
+        })
+        if let fresh = await follow(binding, seconds: 1.8) { runBinding = fresh; binding = fresh }
+        return "已从「\(from)」拖动到「\(to)」"
+    }
+
+    /// Press and hold a named target for `ms` milliseconds, then release.
+    private func longPress(_ raw: String, ms: Int, source: ScreenSource, prefs: Preferences) async throws -> String {
+        let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, (300...5000).contains(ms) else {
+            throw Failure(message: "long_press 需要目标，ms 在 300–5000 之间")
+        }
+        var binding = try await ensureBinding()
+        let still = try await source.capture(detail: false)
+        try binding.validate()
+        let point = try await locatePoint(target, binding: binding, still: still, prefs: prefs)
+        let driver = PointerDriver()
+        try await driver.hold(at: point, seconds: Double(ms) / 1000, deadline: now() + 8, validate: {
+            try binding.validate()
+        })
+        if let fresh = await follow(binding, seconds: 1.5) { runBinding = fresh; binding = fresh }
+        return "已长按「\(target)」约 \(ms) 毫秒"
+    }
+
+    /// Move a labelled AX slider to the requested value with real pointer input
+    /// only. Writing AXValue is deliberately not used: a browser can accept the
+    /// accessibility write while the visible control keeps its old value, which
+    /// would report a success that never happened. The final value is re-read
+    /// from a fresh scan of the window, not from the element we touched.
+    private func slide(_ raw: String, value: Double, source: ScreenSource) async throws -> String {
+        let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, value.isFinite else { throw Failure(message: "slide 需要滑杆名称和数值 value") }
+        var binding = try await ensureBinding()
+        let still = try await source.capture(detail: false)
+        try binding.validate()
+        guard let hit = try await NativeTarget.slider(in: binding, target: target, viewport: still.viewport) else {
+            throw Failure(message: "找不到名为「\(target)」的滑杆")
+        }
+        let span = hit.maximum - hit.minimum
+        guard span > 0 else { throw Failure(message: "滑杆范围无效") }
+        let wanted = max(hit.minimum, min(hit.maximum, value))
+        let tolerance = max(1, span * 0.02)
+        var current = hit.value
+        if abs(current - wanted) <= tolerance {
+            noopSatisfied = true
+            return "滑杆「\(target)」已在 \(number(current))，无需调整"
+        }
+        func fraction(_ v: Double) -> CGFloat { CGFloat(max(0, min(1, (v - hit.minimum) / span))) }
+        let rect = hit.rect
+        let pad: CGFloat = min(11, rect.width / 4)
+        let usable = max(1, rect.width - pad * 2)
+        let y = rect.midY
+        func fresh() async -> Double {
+            guard let again = try? await NativeTarget.slider(in: binding, target: target, viewport: still.viewport)
+            else { return (Access.read(hit.element, "AXValue") as? NSNumber)?.doubleValue ?? current }
+            return again.value
+        }
+        Trace.log("op.slide", ["rect": "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height))",
+                               "value": current, "min": hit.minimum, "max": hit.maximum, "wanted": wanted])
+        for attempt in 0..<3 {
+            if abs(current - wanted) <= tolerance { break }
+            try binding.validate()
+            let fromX = rect.minX + pad + usable * fraction(current)
+            let toX = rect.minX + pad + usable * fraction(wanted)
+            if abs(toX - fromX) >= 6 {
+                let driver = PointerDriver()
+                try await driver.perform(.drag, points: [CGPoint(x: fromX, y: y), CGPoint(x: toX, y: y)],
+                                         deadline: now() + 4.5, didPost: {}, check: { _ in
+                    try binding.validate()
+                })
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                current = await fresh()
+                Trace.log("op.slide", ["stage": "drag", "attempt": attempt, "from": Int(fromX), "to": Int(toX),
+                                       "value": current])
+            }
+            // A drag can miss the handle. Clicking the track at the wanted
+            // position is the second path most sliders honour.
+            if abs(current - wanted) > tolerance {
+                let driver = PointerDriver()
+                if (try? await driver.perform(.click, points: [CGPoint(x: toX, y: y)], deadline: now() + 3,
+                                              didPost: {}, check: { _ in try binding.validate() })) != nil {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    current = await fresh()
+                    Trace.log("op.slide", ["stage": "track_click", "attempt": attempt, "at": Int(toX),
+                                           "value": current])
+                }
+            }
+        }
+        if let freshBinding = await follow(binding, seconds: 1.2) { runBinding = freshBinding; binding = freshBinding }
+        current = await fresh()
+        if abs(current - wanted) <= tolerance {
+            return "已把滑杆「\(target)」调到 \(number(current))"
+        }
+        // The gesture was delivered, but some web sliders never refresh their
+        // accessibility value. That is not a failed action: report what was done
+        // and let the model confirm the visible result on screen.
+        visualOnly = true
+        return "已把滑杆「\(target)」拖到目标位置；本机读数仍是 \(number(current))（部分网页滑杆不刷新读数），请以画面为准"
+    }
+
+    private func number(_ v: Double) -> String {
+        abs(v - v.rounded()) < 0.005 ? String(Int(v.rounded())) : String(format: "%.2f", v)
     }
 
     private func isWindowChrome(_ target: String, binding: DesktopFocus) -> Bool {
@@ -624,7 +818,7 @@ import Foundation
     private func type(_ raw: String, target hint: String = "", source: ScreenSource) async throws -> String {
         let text = raw
         guard !text.isEmpty else { throw Failure(message: "type 需要要写入的文字") }
-        guard FieldEntry.accepts(text) else { throw Failure(message: "输入内容不符合安全规则或超过 120 字") }
+        guard FieldEntry.accepts(text) else { throw Failure(message: "输入内容为空或超过 300 字") }
         var binding = try await ensureBinding()
         let still = try await source.capture(detail: false)
         try binding.validate()
@@ -638,7 +832,7 @@ import Foundation
             if current.isEmpty {
                 try FieldEntry.write(text, at: point, binding: binding, search: false, expected: control,
                                      deadline: now() + 2.5, willWrite: {})
-                guard NativeTarget.confirms(hit, input: text, in: binding) else {
+                guard await NativeTarget.confirms(hit, input: text, in: binding) else {
                     throw Failure(message: "写入后核对失败，不会重复写入")
                 }
                 return "已写入文字并核对"
@@ -659,7 +853,8 @@ import Foundation
             guard after.utf8.elementsEqual(expected.utf8) else {
                 throw Failure(message: "写入后核对失败，不会重复写入")
             }
-            return selected > 0 ? "已替换选中文字并核对" : "已在文末追加文字并核对"
+            return selected > 0 ? "已替换选中文字并核对"
+                : "输入框原有内容「\(String(current.prefix(40)))」，已在文末追加并核对；需要替换请先全选删除再输入"
         }
         // No blank AX text area found: type into whatever control has focus
         // in the bound app without pressing Return.
@@ -717,6 +912,9 @@ import Foundation
 struct Command {
     let verb: String
     let arg: String
+    var destination: String = ""
+    var value: Double = 0
+    var ms: Int = 0
     var summary: String {
         switch verb {
         case "open_app": return "打开 \(arg)"
@@ -726,6 +924,10 @@ struct Command {
         case "double_click": return "双击 \(arg)"
         case "type": return "输入文字"
         case "wait": return "等待"
+        case "inspect": return "读取完整文本"
+        case "drag": return "拖动 \(arg) 到 \(destination)"
+        case "long_press": return "长按 \(arg)"
+        case "slide": return "滑动 \(arg)"
         case "done": return "完成"
         case "fail": return "无法继续"
         default: return verb
@@ -884,7 +1086,7 @@ struct Command {
     }
 
     static let advisorSystem = """
-    你是桌面操作任务的决策顾问，只负责动脑，不负责操作。根据“现在要决定的事”、当前窗口可读文本和最近操作，给出下一步最稳妥、具体、可执行的建议。
+    你是桌面操作任务的决策顾问，只负责动脑，不负责操作。根据“现在要决定的事”、当前窗口可读文本、最近操作和附带的当前屏幕截图，给出下一步最稳妥、具体、可执行的建议。若可读文本里有控件名称就用名称；只有截图里才看得到的可识别界面或内容（日期选择器、图标、画布、图表、照片等）可依据截图里的文字和位置给出建议。
     - 只依据可读文本里真实存在的状态、数值和按钮/选项作判断；不要编造不存在的目标；建议里用到的目标名称必须原样照抄可读文本里的标签。
     - 遵守该任务所在领域（游戏、编辑器、表单、网页等）的普遍规则。对局类任务先把完整局面读清楚（轮次、桌面牌/状态、自己的全部手牌或资源、已选、可点项、提示行），推演合法走法后再给建议；不要建议使用提示、托管、自动选择等辅助功能，除非任务明确要求。
     - 只给一个明确的下一步建议，最多两句话，直接说做什么（例如“选择 红桃Q 和 梅花Q，然后点 出牌”），不要长篇解释、不要 markdown、不要复述整段局面。
@@ -895,9 +1097,9 @@ struct Command {
                            maxTokens: 4096, temperature: 0.1, tag: "task.planner")
     }
 
-    func advise(context: String) async throws -> String {
-        try await generate(system: Self.advisorSystem, context: context, jpeg: nil,
-                           maxTokens: 800, temperature: 0.2, tag: "think.advisor")
+    func advise(context: String, jpeg: String?) async throws -> String {
+        try await generate(system: Self.advisorSystem, context: context, jpeg: jpeg,
+                           maxTokens: 900, temperature: 0.2, tag: "think.advisor")
     }
 
     private func generate(system: String, context: String, jpeg: String?,

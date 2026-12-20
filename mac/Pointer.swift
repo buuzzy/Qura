@@ -70,6 +70,30 @@ enum PointerOrigin {
         event.setIntegerValueField(.mouseEventClickState, value: count)
         return event
     }
+    /// Press and hold at one point for a duration, then release. Used by the
+    /// realtime `long_press` action; cancellation releases the button.
+    func hold(at p: CGPoint, seconds: TimeInterval, deadline: TimeInterval,
+              validate: () throws -> Void) async throws {
+        guard held == nil, seconds > 0, seconds <= 10 else { throw Problem("blocked") }
+        let down = try Self.mouse(.leftMouseDown, p), up = try Self.mouse(.leftMouseUp, p)
+        try Task.checkCancellation()
+        try validate()
+        guard now() < deadline else { throw Problem("blocked") }
+        held = up
+        defer { if held === up { release() } }
+        down.post(tap: .cghidEventTap)
+        var elapsed: TimeInterval = 0
+        while elapsed < seconds {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try Task.checkCancellation()
+            try validate()
+            elapsed += 0.05
+        }
+        guard held === up else { throw CancellationError() }
+        held = nil
+        up.post(tap: .cghidEventTap)
+    }
+
     func perform(_ action: PointerAction, points: [CGPoint], deadline: TimeInterval,
                  didPost: () -> Void, check: (_ dragging: Bool) throws -> Void) async throws {
         guard !action.isField else { throw Problem("blocked") }
@@ -99,17 +123,31 @@ enum PointerOrigin {
         } else if action == .drag {
             let down = try Self.mouse(.leftMouseDown, p), up = try Self.mouse(.leftMouseUp, p)
             let moves = try path.dropFirst().map { try Self.mouse(.leftMouseDragged, $0) }
+            // Hover the start point first: web and Electron controls only begin a
+            // drag when the pointer is already over the handle when it is pressed.
+            let hover = try Self.mouse(.mouseMoved, p, count: 0)
             try validate()
             held = up
             defer { if held === up { release() } }
+            hover.post(tap: .cghidEventTap)
+            try await Task.sleep(nanoseconds: 40_000_000)
+            try validate()
             down.post(tap: .cghidEventTap); didPost()
+            // Give the target time to register the press before the first move,
+            // otherwise a fast drag is read as a plain click.
+            try await Task.sleep(nanoseconds: 70_000_000)
             for move in moves {
-                try await Task.sleep(nanoseconds: 14_000_000)
+                try await Task.sleep(nanoseconds: 16_000_000)
                 guard held === up else { throw CancellationError() }
                 try validate(dragging: true)
                 up.location = move.location
                 move.post(tap: .cghidEventTap)
             }
+            try await Task.sleep(nanoseconds: 40_000_000)
+            guard held === up else { throw CancellationError() }
+            try validate(dragging: true)
+            held = nil
+            up.post(tap: .cghidEventTap)
         } else {
             let right = action == .rightClick
             let pairs: Int64 = action == .doubleClick ? 2 : 1

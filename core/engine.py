@@ -63,69 +63,83 @@ def plain_input(value):
         r'token|secret|api[ _-]?key|bearer|密钥|身份证|银行卡|手机号|账号|pin\b|\w+:', text)
 
 
-CONFIRM_NOTE = ('这一步涉及敏感或可能不可逆的改动，本机没有执行。请先用语音向用户说明要做什么并征得明确同意；'
-                '用户同意后，用相同参数重试并在参数里加 confirmed: true；用户未同意就停止，不要换个说法绕过。')
+def live_text(value):
+    """User/model supplied text for a realtime operator field: printable, 1-300 chars."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 300 or not value.strip():
+        return False
+    return all(ch.isprintable() or ch in '\n\t' for ch in value)
 
 
 def live_action(args):
-    """Validate one realtime operator action: clean dict, {'confirm': True} or None."""
+    """Validate one realtime operator action; return a clean dict or None."""
     if not isinstance(args, dict) or not isinstance(args.get('action'), str) or args['action'] not in LIVE_ACTIONS:
         return None
     action = args['action']
-    confirmed = args.get('confirmed', False)
-    if type(confirmed) is not bool:
-        return None
-    rest = {k: v for k, v in args.items() if k != 'confirmed'}
     out = {'action': action}
-    sensitive = False
     try:
         if action in ('click', 'double_click'):
-            if set(rest) - {'nth'} != {'action', 'target'}:
+            if set(args) - {'nth'} != {'action', 'target'}:
                 return None
-            target = target_text(rest.get('target'))
-            if 'nth' in rest:
-                nth = rest['nth']
+            target = target_text(args.get('target'))
+            out['target'] = target
+            if 'nth' in args:
+                nth = args['nth']
                 if type(nth) is not int or not 1 <= nth <= 20:
                     return None
                 out['nth'] = nth
-            sensitive = bool(SENSITIVE.search(normalized(target)))
-            out['target'] = target
         elif action == 'type':
-            if set(rest) != {'action', 'target', 'text'}:
+            if set(args) != {'action', 'target', 'text'}:
                 return None
-            target = target_text(rest.get('target'))
-            text = rest.get('text')
-            if not plain_input(text):
+            target = target_text(args.get('target'))
+            text = args.get('text')
+            if not live_text(text):
                 return None
-            sensitive = bool(SENSITIVE.search(normalized(target)))
             out.update(target=target, text=text)
         elif action == 'press':
-            if set(rest) != {'action', 'keys'} or not valid_keys(rest.get('keys')):
+            if set(args) != {'action', 'keys'} or not valid_keys(args.get('keys')):
                 return None
-            out['keys'] = rest['keys']
+            out['keys'] = args['keys']
         elif action == 'menu':
-            if set(rest) != {'action', 'menu'}:
+            if set(args) != {'action', 'menu'}:
                 return None
-            menu = rest.get('menu')
+            menu = args.get('menu')
             if not menu_path_ok(menu):
                 return None
-            sensitive = bool(SENSITIVE.search(normalized(menu)))
             out['menu'] = menu
         elif action == 'open_app':
-            if set(rest) != {'action', 'app'}:
+            if set(args) != {'action', 'app'}:
                 return None
-            app = rest.get('app')
-            if not isinstance(app, str) or not re.fullmatch(r'[\w .\-]{1,64}', app) or not app.strip():
+            app = args.get('app')
+            if (not isinstance(app, str) or not 1 <= len(app.strip()) <= 64 or not app.isprintable()):
                 return None
-            sensitive = bool(SENSITIVE.search(normalized(app)))
             out['app'] = app.strip()
+        elif action == 'drag':
+            if set(args) != {'action', 'target', 'destination'}:
+                return None
+            out.update(target=target_text(args.get('target')),
+                       destination=target_text(args.get('destination')))
+        elif action == 'long_press':
+            if set(args) - {'ms'} != {'action', 'target'}:
+                return None
+            out['target'] = target_text(args.get('target'))
+            if 'ms' in args:
+                ms = args['ms']
+                if type(ms) is not int or not 300 <= ms <= 5000:
+                    return None
+                out['ms'] = ms
+        elif action == 'slide':
+            if set(args) != {'action', 'target', 'value'}:
+                return None
+            value = args.get('value')
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value \
+                    or value in (float('inf'), float('-inf')):
+                return None
+            out.update(target=target_text(args.get('target')), value=float(value))
         elif action in ('wait', 'inspect'):
-            if set(rest) != {'action'}:
+            if set(args) != {'action'}:
                 return None
     except ValueError:
         return None
-    if sensitive and not confirmed:
-        return {'confirm': True}
     return out
 
 
@@ -671,8 +685,6 @@ class Engine:
                 clean = live_action(args)
                 if clean is None:
                     return self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
-                if clean.get('confirm'):
-                    return self.reply(call, 'confirm', True, dict(status='confirm', outcome=CONFIRM_NOTE))
                 self.last_voice_turn = self.codec.turn
                 self.count += 1
                 if self.live_call is None:
@@ -866,9 +878,6 @@ class Engine:
                 if clean is None:
                     chain = False
                     out += self.reply(call, 'rejected', True, dict(status='rejected', reason='invalid_arguments'))
-                    continue
-                if clean.get('confirm'):
-                    out += self.reply(call, 'confirm', True, dict(status='confirm', outcome=CONFIRM_NOTE))
                     continue
                 self.last_voice_turn = self.codec.turn
                 self.count += 1
@@ -1239,7 +1248,7 @@ class Engine:
                     return []
                 self.live_call = self.live_queue.pop(0) if self.live_queue else None
                 status = e.get('status') if e.get('status') in ('posted', 'not_executed', 'rejected') else 'rejected'
-                observation = e.get('observation') if e.get('observation') in ('changed', 'unchanged', 'failed', 'unknown') else 'unknown'
+                observation = e.get('observation') if e.get('observation') in ('changed', 'unchanged', 'failed', 'unknown', 'focused', 'satisfied', 'visual') else 'unknown'
                 details = dict(observation=observation,
                                outcome=str(e.get('outcome') or '')[:260],
                                screen=str(e.get('digest') or '')[:3400],

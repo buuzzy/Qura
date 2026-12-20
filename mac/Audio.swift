@@ -181,9 +181,24 @@ final class MicConverter {
         }
         return pcm
     }
+    /// Restart an engine stopped by a route change. Voice processing renegotiates
+    /// the route right after start, so playback can arrive while the engine is
+    /// still down; the caller degrades to silent instead of ending the session.
+    @discardableResult func revive() -> Bool {
+        guard let engine else { return false }
+        if engine.isRunning { return true }
+        do {
+            try engine.start()
+            Trace.log("audio.revived", [:])
+            return true
+        } catch {
+            Trace.log("audio.revive_failed", ["error": "\(error)"])
+            return false
+        }
+    }
     func play(_ base64: String) throws {
-        guard let player, let format, engine?.isRunning == true,
-              let data = Data(base64Encoded: base64) else { throw Problem("output") }
+        guard let player, let format, let data = Data(base64Encoded: base64) else { throw Problem("output") }
+        if engine?.isRunning != true, !revive() { throw Problem("output") }
         let buffer = try Self.decode(data, format: format)
         let n = Int(buffer.frameLength), version = outputVersion
         // Gemini can deliver a long reply faster than real time; allow two
