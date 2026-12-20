@@ -31,7 +31,7 @@
 - 过程：51 个桌面动作（34 次点击 + 17 次等待）+ 6 次 `think`；全部动作成功；`unchanged` 只出现在 `wait`；未出现「打不过上家 / 请先选牌」等无效操作；所用目标只有「不叫 / 不出 / 出牌 / 手牌标签」，无「提示 / 再来一局 / 重新发牌」。
 - 顾问示例：首步建议「不叫」（单牌过多）；「红桃J 无法压过梅花J，选梅花Q」；「选三张6带两张4」。
 - 最终画面：农民获胜，你赢了；战绩 `胜 1 负 0`，轮次「结束」，`actions` 区只显示「再来一局」（未被点击）。
-- 证据：`win.png`；本地完整日志 `win.trace.jsonl`（`*.jsonl` 被 `.gitignore` 忽略，需用 `~/Library/Logs/Qura/trace.jsonl` 复制）。
+- 证据：截图 `win.png` 只保留在产生它的那台 Mac 上，未纳入仓库；本地完整日志 `win.trace.jsonl`（`*.jsonl` 被 `.gitignore` 忽略，需用 `~/Library/Logs/Qura/trace.jsonl` 复制）。
 
 ## 迭代记录
 

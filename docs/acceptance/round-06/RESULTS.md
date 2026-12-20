@@ -28,7 +28,7 @@
 ## AUTO-01 连续三任务回归（真实 Gemini Live + gemini-3.8-flash 规划 + Swift/TextEdit）
 
 - 方式：`QURA_AUTOMATION=1`，自 stdin 发送 `say` → `realtimeInput.text`（文字输入，非麦克风），其余链路真实。初始 TextEdit 已退出且无文档。
-- 结果：**3/3 PASS**，总耗时 59.8 秒（日志 `AUTO-01.trace.jsonl` 186 行，截图 `AUTO-01.png`）。
+- 结果：**3/3 PASS**，总耗时 59.8 秒（日志 `AUTO-01.trace.jsonl` 186 行；截图 `AUTO-01.png` 只保留在产生它的那台 Mac 上，未纳入仓库）。
   1. `task(goal=打开文本编辑应用，新建一份空白文稿，并在其中输入“春天的花园”，不要按回车)` → `open_app 文本编辑` → `press cmd+n` → `type 春天的花园` → `done` → completed。
   2. `task(goal=在文本编辑应用中输入陶渊明的饮酒其五，内容为结庐在人境…欲辨已忘言。)` → 自动绑定文本编辑窗口 → `press cmd+a` → `type 结庐在人境…欲辨已忘言。` → `done` → completed（截图核对正文 67 字完整）。
   3. `task(goal=在文本编辑应用中输入数字 1)` → 自动绑定 → `type 1`（文末追加） → `done` → completed（截图核对正文末尾为 `欲辨已忘言。1`）。

@@ -36,3 +36,10 @@ __pycache__/
 *.pcm
 /screenshots/
 /recordings/
+
+# Acceptance screenshots of a real desktop: kept on the machine that produced
+# them, never committed, because they show the operator's own windows.
+docs/acceptance/round-06/AUTO-01.png
+docs/acceptance/round-08/win.png
+docs/acceptance/round-09/live-win.png
+docs/acceptance/round-10/live-controls.png
