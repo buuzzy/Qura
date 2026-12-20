@@ -102,8 +102,8 @@ flowchart LR
 ### 构建与运行
 
 ```bash
-git clone https://github.com/buuzzy/qura-macos.git
-cd qura-macos
+git clone https://github.com/buuzzy/Qura.git
+cd Qura
 
 bash dev.sh doctor   # 环境检查（不读密钥、不申请权限）
 bash dev.sh test     # 220 项离线测试 + 原生离线自检
@@ -220,7 +220,7 @@ touch ~/Library/Logs/Qura/diagnostics.on     # 之后每次启动都记录；删
 ## 目录结构
 
 ```
-qura-macos/
+Qura/
 ├── core/            Python 核心：协议适配、提示词、参数校验、流式队列、定位请求
 │   ├── realtime.py    实时协议（Gemini Bidi / Qwen Omni）、提示词与工具 schema
 │   ├── engine.py      动作校验、流式队列、完成校验、诊断记录

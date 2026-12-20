@@ -4,7 +4,7 @@
 
 > **可直接交给 Mac Agent**
 >
-> 请在有权访问 `buuzzy/qura-macos` 的 M4 Mac 上检出 `handoff/m4-v0.1.0`，对照交付消息核实提交 SHA。先读 `README.md` 和本页，完成第 1～2 节。只做环境检查、离线回归、原生编译、合成图演练与未共享状态启动。缺工具或权限就报告，不自动安装、重置权限、读取已有密钥、启动共享或运行 `--online`。编译报错请保留第一个具体错误和文件行号，在独立分支做最小修复并复测。把第 3～5 节交给用户分阶段确认，密钥由用户本人填写，实际单击由用户本人确认。按末尾模板交回结果，区分未测与失败，不直接合并 PR。
+> 请在有权访问 `buuzzy/Qura` 的 M4 Mac 上检出 `handoff/m4-v0.1.0`，对照交付消息核实提交 SHA。先读 `README.md` 和本页，完成第 1～2 节。只做环境检查、离线回归、原生编译、合成图演练与未共享状态启动。缺工具或权限就报告，不自动安装、重置权限、读取已有密钥、启动共享或运行 `--online`。编译报错请保留第一个具体错误和文件行号，在独立分支做最小修复并复测。把第 3～5 节交给用户分阶段确认，密钥由用户本人填写，实际单击由用户本人确认。按末尾模板交回结果，区分未测与失败，不直接合并 PR。
 
 ## 1. 确认源码和工具链
 
@@ -13,8 +13,8 @@
 在打算长期保留项目的位置运行。首次克隆时请确保没有同名目录：
 
 ```bash
-git clone --branch handoff/m4-v0.1.0 https://github.com/buuzzy/qura-macos.git
-cd qura-macos
+git clone --branch handoff/m4-v0.1.0 https://github.com/buuzzy/Qura.git
+cd Qura
 git status --short --branch
 git rev-parse HEAD
 bash dev.sh doctor

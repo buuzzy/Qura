@@ -281,7 +281,7 @@ struct Probe {
 
     static func help() {
         let choice = run(dialog("用语音操作 Mac", "点麦克风，确认共享后直接说出目标。Qura 会根据当前窗口和可用控件逐步操作。如需执行，请先在日常设置允许操作电脑。\n\n只想知道位置，可以问“搜索框在哪里？”\n\n暂停后说“继续”可请求重新核对。选“我来操作”后本次只能对话，不能恢复任务。两者都不会停止共享。点红色停止键结束共享并清除本次记录和应用授权。启用操作时也可按 Control + Option + Q。\n\n反馈时请写明操作、预期和实际结果，不要附上密钥或敏感画面。反馈入口需要仓库访问权限。", actions: ["打开反馈页面", "关闭"]))
-        if choice == .alertFirstButtonReturn, let url = URL(string: "https://github.com/buuzzy/qura-macos/issues/new") {
+        if choice == .alertFirstButtonReturn, let url = URL(string: "https://github.com/buuzzy/Qura/issues/new") {
             NSWorkspace.shared.open(url)
         }
     }

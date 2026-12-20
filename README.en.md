@@ -102,8 +102,8 @@ flowchart LR
 ### Build and run
 
 ```bash
-git clone https://github.com/buuzzy/qura-macos.git
-cd qura-macos
+git clone https://github.com/buuzzy/Qura.git
+cd Qura
 
 bash dev.sh doctor   # environment check (reads no keys, requests no permissions)
 bash dev.sh test     # 220 offline tests + native offline self-checks
@@ -220,7 +220,7 @@ The failures and fixes of every round are written up in the matching `RESULTS.md
 ## Repository layout
 
 ```
-qura-macos/
+Qura/
 ├── core/            Python core: protocol adapters, prompts, validation, streaming queue, grounding
 │   ├── realtime.py    Live protocols (Gemini Bidi / Qwen Omni), prompts and tool schemas
 │   ├── engine.py      Action validation, streaming queue, finish check, diagnostics records
